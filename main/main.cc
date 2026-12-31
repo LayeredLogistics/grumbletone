@@ -6,6 +6,7 @@
 #include "notebooks.h"
 #include "pins.h"
 #include "settings_store.h"
+#include "sketch.h"
 #include "wake_word.h"
 #include "wifi_portal.h"
 
@@ -577,15 +578,26 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "Keep spoken answers short and witty. You are a bench assistant for "
             "electronics, mechanics, and tube-radio repair. Say values out loud, and "
             "when a number, resistor, or spec is worth seeing, also call show_card. "
-            "Call set_emotion when your mood changes. When the owner says jot that down "
+            "When a diagram would help, call show_sketch. The canvas is 128 by 128, "
+            "origin top-left, x right, y down, coordinates 0 to 127. Use at most 24 "
+            "bold elements, stroke width 2, and the colors amber, brass, green, cream, "
+            "red, dim, ink. Ops are line, polyline, rect, circle, arc, arrow, text, "
+            "resistor, cap, gnd, diode, battery, and switch. Text size is tiny or large. "
+            "Keep labels short. Prefer large text for the few words that matter. "
+            "Leave the top 12 pixels clear when you set a title, and keep labels above "
+            "the bottom ticker. Prefer symbols and thick wires over tiny detail. "
+            "A voltage divider, a header pinout, a wiring sketch, or a simple waveform "
+            "should stay sparse and readable at 128 pixels. Call set_emotion when your mood changes. When the owner says jot that down "
             "or remember that, call save_note. When they name a project, call load_topic. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
     }
     return "You are " + character.name + ", " + character.personality +
            ". You are helping at an electronics and repair bench. Keep spoken answers "
-           "short. Use show_card for values worth seeing, save_note when asked to "
-           "remember something, and load_topic when the owner switches projects. "
-           "Call set_emotion when your mood changes.";
+           "short. Use show_card for values worth seeing, and show_sketch for a "
+           "simple 128x128 diagram. Keep sketch strokes bold, labels short, and "
+           "the drawing sparse enough to read on a tiny screen. Use save_note "
+           "when asked to remember something, and load_topic when the owner switches "
+           "projects. Call set_emotion when your mood changes.";
 }
 
 void ApplyCharacter(const CharacterCard& character) {
@@ -825,6 +837,75 @@ extern "C" void app_main(void) {
             }
             if (card.title.empty()) {
                 card.title = "CARD";
+            }
+            CardsPush(card);
+            return std::string("{\"ok\":true}");
+        },
+    });
+    g_live.RegisterTool({
+        "show_sketch",
+        "Draw a simple diagram on the 128x128 card. Origin is top-left, x right, "
+        "y down, coordinates 0-127. Use at most 24 elements and stroke width 2. "
+        "Colors: amber, brass, green, cream, red, dim, ink. Unknown colors become "
+        "amber. Optional title, at most 16 characters, sits in the top 12 pixels. "
+        "bg is ink or dim. Each draw item needs op. "
+        "line: x1 y1 x2 y2. polyline: pts as flat x,y pairs, up to 16 points. "
+        "rect: x y w h, optional fill; w and h are the size, sw is the stroke. "
+        "circle: x y r, optional fill. arc: x y r a0 a1, 0 degrees to the right, "
+        "angles counter-clockwise. arrow: x1 y1 x2 y2, head at x2 y2. "
+        "text: x y s size tiny or large, at most 16 characters. "
+        "resistor, cap, diode, battery, switch: center x y, dir h or v. "
+        "resistor len 16-80. diode may set led true. switch may set closed true. "
+        "gnd: x y at the top of the ground symbol. "
+        "Stroke w is 1-3 except on a rect. Keep drawings bold, sparse, and readable.",
+        "{\"type\":\"object\",\"properties\":{"
+        "\"title\":{\"type\":\"string\",\"description\":\"Optional title, max 16 chars.\"},"
+        "\"bg\":{\"type\":\"string\",\"description\":\"ink or dim\"},"
+        "\"draw\":{\"type\":\"array\",\"description\":\"Up to 24 drawing elements.\","
+        "\"items\":{\"type\":\"object\",\"properties\":{"
+        "\"op\":{\"type\":\"string\",\"description\":\"line, polyline, rect, circle, arc, arrow, text, resistor, cap, gnd, diode, battery, or switch\"},"
+        "\"c\":{\"type\":\"string\",\"description\":\"amber, brass, green, cream, red, dim, or ink\"},"
+        "\"w\":{\"type\":\"integer\",\"description\":\"Stroke 1-3. On a rect, width in pixels.\"},"
+        "\"h\":{\"type\":\"integer\",\"description\":\"Rect height in pixels.\"},"
+        "\"sw\":{\"type\":\"integer\",\"description\":\"Rect stroke width 1-3.\"},"
+        "\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},"
+        "\"x1\":{\"type\":\"integer\"},\"y1\":{\"type\":\"integer\"},"
+        "\"x2\":{\"type\":\"integer\"},\"y2\":{\"type\":\"integer\"},"
+        "\"r\":{\"type\":\"integer\"},"
+        "\"a0\":{\"type\":\"integer\"},\"a1\":{\"type\":\"integer\"},"
+        "\"pts\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"description\":\"Flat x,y pairs for a polyline.\"},"
+        "\"s\":{\"type\":\"string\"},"
+        "\"size\":{\"type\":\"string\",\"description\":\"tiny or large\"},"
+        "\"dir\":{\"type\":\"string\",\"description\":\"h or v\"},"
+        "\"len\":{\"type\":\"integer\"},"
+        "\"fill\":{\"type\":\"boolean\"},\"led\":{\"type\":\"boolean\"},"
+        "\"closed\":{\"type\":\"boolean\"}},"
+        "\"required\":[\"op\"]}}},\"required\":[\"draw\"]}",
+        [](const std::string& args) {
+            std::string error;
+            std::string clean = ParseSketch(args, error);
+            if (clean.empty()) {
+                cJSON* err = cJSON_CreateObject();
+                cJSON_AddStringToObject(err, "error", error.empty() ? "bad sketch" : error.c_str());
+                char* printed = cJSON_PrintUnformatted(err);
+                std::string result = printed ? printed : "{\"error\":\"bad sketch\"}";
+                if (printed) {
+                    cJSON_free(printed);
+                }
+                cJSON_Delete(err);
+                return result;
+            }
+            InfoCard card;
+            card.type = "sketch";
+            card.title = "SKETCH";
+            card.sketch_json = clean;
+            cJSON* root = cJSON_Parse(clean.c_str());
+            const cJSON* title = root ? cJSON_GetObjectItem(root, "title") : nullptr;
+            if (cJSON_IsString(title)) {
+                card.title = title->valuestring;
+            }
+            if (root) {
+                cJSON_Delete(root);
             }
             CardsPush(card);
             return std::string("{\"ok\":true}");

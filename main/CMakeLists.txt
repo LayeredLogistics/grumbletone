@@ -10,6 +10,7 @@ idf_component_register(
         "menu.cc"
         "notebooks.cc"
         "wake_word.cc"
+        "sketch.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live

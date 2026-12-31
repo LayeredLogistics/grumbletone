@@ -13,7 +13,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Session resumption, context-window compression, and reconnect after `goAway`.
 - Barge-in: tap the right button while it is talking to interrupt and listen.
 - Procedural radio face with moods, plus `set_emotion`.
-- Info cards, including resistor color bands, and an optional subtitle ticker.
+- Info cards, including resistor color bands, sketch diagrams, and an optional subtitle ticker.
 - Notebook ledger in a 4 MB SPIFFS partition. Google Drive sync is not in this build; notes are Markdown and JSON so they can sync later.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
 
@@ -65,7 +65,9 @@ idf.py build
 idf.py merge-bin -o release/grumbletone-aipi-lite-merged.bin
 ```
 
-The app image is about 1.1 MB and fits the 4 MB factory partition. Notebooks use the 4 MB `storage` partition. The Hi ESP model sits in the 1 MB `model` partition and is included in the merged image.
+The app image fits the 4 MB factory partition. Notebooks use the 4 MB `storage` partition. The Hi ESP model sits in the 1 MB `model` partition and is included in the merged image.
+
+Host previews of the face, cards, and sample sketches are in `preview/`. Rebuild them with `/usr/bin/python3 preview/render_faces.py`.
 
 ## Flashing
 
@@ -123,11 +125,32 @@ This build was compiled, not run on the board. On first boot, check:
 
 1. Setup portal, then a short spoken question.
 2. Ask for a resistor value and confirm a card appears. Left tap flips cards, left hold dismisses.
-3. Both buttons open the menu. Toggle subtitles and pocket lock.
-4. Say "jot that down" on a named topic, then "let's work on" that topic and watch for the tuning handoff.
+3. Ask for a voltage divider sketch and confirm a bold diagram card appears.
+4. Both buttons open the menu. Toggle subtitles and pocket lock.
+5. Say "jot that down" on a named topic, then "let's work on" that topic and watch for the tuning handoff.
 
 ## Layout
 
 - `components/gemini_live/` — Gemini Live protocol. No board or UI headers.
-- `main/` — AIPI Lite hardware, face, cards, menu, notebooks.
+- `main/` — AIPI Lite hardware, face, cards, sketches, menu, notebooks.
+- `preview/` — host GIFs of the face, cards, and sample sketches.
 - `release/grumbletone-aipi-lite-merged.bin` — flash at `0x0`.
+
+## Sketch cards
+
+`show_sketch` draws on the 128x128 card. Origin is top-left, x right, y down, coordinates 0 to 127. A sketch may have a title, a background of `ink` or `dim`, and up to 24 elements. Stroke width is 1 to 3, and 2 is the readable default. Colors are `amber`, `brass`, `green`, `cream`, `red`, `dim`, and `ink`. Unknown colors become amber. Bad JSON or a sketch with nothing drawable is rejected and no card is stored. Out-of-range numbers are clamped. Unknown ops are dropped.
+
+| Op | Fields |
+| --- | --- |
+| `line` | `x1 y1 x2 y2` |
+| `polyline` | `pts` as flat x,y pairs, up to 16 points |
+| `rect` | `x y w h`, optional `fill`. `w` and `h` are the size. `sw` is the stroke. |
+| `circle` | `x y r`, optional `fill` |
+| `arc` | `x y r a0 a1`. 0 degrees points right. Angles run counter-clockwise. |
+| `arrow` | `x1 y1 x2 y2`, head at `x2 y2` |
+| `text` | `x y s`, `size` `tiny` or `large`, at most 16 characters |
+| `resistor` | center `x y`, `dir` `h` or `v`, `len` 16 to 80 |
+| `cap`, `diode`, `battery`, `switch` | center `x y`, `dir` `h` or `v`. `diode` may set `led`. `switch` may set `closed`. |
+| `gnd` | `x y` at the top of the ground symbol |
+
+Keep drawings bold and sparse. Leave the top 12 pixels clear when a title is set, and keep labels above the subtitle ticker. Sketch cards stay in the same 20-card history as the other cards.

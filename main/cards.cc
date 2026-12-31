@@ -1,6 +1,7 @@
 #include "cards.h"
 
 #include "display.h"
+#include "sketch.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -130,6 +131,11 @@ void CardsDraw() {
     }
     InfoCard card = g_cards[g_index];
     Unlock();
+
+    if (card.type == "sketch" && !card.sketch_json.empty()) {
+        DrawSketch(card.sketch_json);
+        return;
+    }
 
     DrawFrame();
     DrawClipped(12, 12, card.title, Rgb(230, 180, 70), 1, 16);
