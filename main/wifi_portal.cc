@@ -1,5 +1,7 @@
 #include "wifi_portal.h"
 
+#include "display.h"
+
 #include <esp_event.h>
 #include <esp_http_server.h>
 #include <esp_log.h>
@@ -273,6 +275,14 @@ void WifiStartSetupPortal(const DeviceSettings& current) {
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_LOGI(TAG, "setup AP %s", ap_name.c_str());
+    DisplayClear(Rgb(12, 8, 6));
+    DisplayText(8, 8, "SETUP", Rgb(240, 180, 70), 2);
+    DisplayText(4, 36, "JOIN WIFI", Rgb(200, 180, 120), 1);
+    DisplayText(4, 48, ap_name.c_str(), Rgb(120, 220, 90), 1);
+    DisplayText(4, 68, "THEN OPEN", Rgb(200, 180, 120), 1);
+    DisplayText(4, 80, "192.168.4.1", Rgb(120, 220, 90), 1);
+    DisplayText(4, 104, "ADD API KEY", Rgb(200, 180, 120), 1);
+    DisplayFlush();
 
     httpd_config_t http = HTTPD_DEFAULT_CONFIG();
     http.server_port = 80;

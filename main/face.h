@@ -24,3 +24,5 @@ void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms);
 
 // Overlay helpers used by cards, menu, and the setup screen.
 void FaceDrawBanner(const char* line);
+void FaceDrawGuest(const char* name, uint8_t hue, float audio_level, uint32_t t_ms);
+void FaceDrawHandoff(uint32_t t_ms);

@@ -1,0 +1,14 @@
+Grumbletone firmware.
+
+Pin map, display orientation, ES8311 reset sequence, and power-hold behavior
+are taken from the xiaozhi-esp32 AIPI Lite board support:
+
+  https://github.com/78/xiaozhi-esp32
+  Copyright (c) 2025 Shenzhen Xinzhi Future Technology Co., Ltd.
+  Copyright (c) 2025 Project Contributors
+  MIT License
+
+Gemini Live message shapes were checked against Google's BidiGenerateContent
+WebSocket documentation and against the MIT-licensed Bap firmware's
+gemini_live_protocol.cc (https://github.com/vietanhdev/bap). This component
+is a new implementation, not a rebase of that older xiaozhi tree.

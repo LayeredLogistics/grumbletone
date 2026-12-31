@@ -3,6 +3,7 @@
 #include "display.h"
 #include "face.h"
 #include "menu.h"
+#include "notebooks.h"
 #include "pins.h"
 #include "settings_store.h"
 #include "wifi_portal.h"
@@ -16,6 +17,7 @@
 #include <esp_heap_caps.h>
 #include <cJSON.h>
 #include <esp_sleep.h>
+#include <esp_netif_sntp.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -51,6 +53,8 @@ FaceMood g_tool_mood = FaceMood::kIdle;
 std::atomic<int64_t> g_tool_mood_until{0};
 std::atomic<bool> g_locked{false};
 std::atomic<bool> g_volume_mode{false};
+std::atomic<bool> g_handoff{false};
+CharacterCard g_character;
 
 void HoldPower() {
     rtc_gpio_init(POWER_CONTROL_PIN);
@@ -143,6 +147,18 @@ bool ButtonDown(gpio_num_t pin) {
 
 void DrawStatus() {
     uint32_t t = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    if (g_status == "SETUP") {
+        DisplayClear(Rgb(12, 8, 6));
+        DisplayText(8, 8, "SETUP", Rgb(240, 180, 70), 2);
+        DisplayText(4, 36, "JOIN WIFI", Rgb(200, 180, 120), 1);
+        std::string ap = WifiApName();
+        DisplayText(4, 48, ap.empty() ? "STARTING AP" : ap.c_str(), Rgb(120, 220, 90), 1);
+        DisplayText(4, 68, "THEN OPEN", Rgb(200, 180, 120), 1);
+        DisplayText(4, 80, "192.168.4.1", Rgb(120, 220, 90), 1);
+        DisplayText(4, 104, "ADD API KEY", Rgb(200, 180, 120), 1);
+        DisplayFlush();
+        return;
+    }
     if (g_locked.load()) {
         DisplayClear(Rgb(8, 6, 4));
         DisplayText(28, 52, "LOCKED", Rgb(240, 180, 70), 2);
@@ -165,8 +181,21 @@ void DrawStatus() {
         DisplayFlush();
         return;
     }
+    if (g_handoff.load()) {
+        FaceDrawHandoff(t);
+        DisplayFlush();
+        return;
+    }
     if (CardsVisible()) {
         CardsDraw();
+        if (g_settings.subtitles) {
+            TickerDraw(t);
+        }
+        DisplayFlush();
+        return;
+    }
+    if (g_character.face != "radio" && !g_character.face.empty()) {
+        FaceDrawGuest(g_character.name.c_str(), g_character.hue, g_live.output_level(), t);
         if (g_settings.subtitles) {
             TickerDraw(t);
         }
@@ -178,9 +207,11 @@ void DrawStatus() {
         mood = g_tool_mood;
     }
     FaceDraw(mood, g_live.output_level(), t);
-    if (g_settings.subtitles) {
+    if (g_settings.subtitles && g_status != "SETUP" && g_status != "WIFI" && g_status != "WARMING") {
         TickerDraw(t);
-    } else {
+    }
+    if (g_status == "SETUP" || g_status == "WIFI" || g_status == "WARMING" || g_status == "ERROR" ||
+        !g_settings.subtitles) {
         FaceDrawBanner(g_status.c_str());
     }
     DisplayFlush();
@@ -198,9 +229,11 @@ void ApplyMenuChoice() {
         case 0: {  // Characters
             InfoCard card;
             card.title = "CHARACTERS";
-            card.value = "HOME";
-            card.detail = "Grumbletone";
-            card.lines = {"Topic faces arrive", "with the ledger"};
+            card.value = g_character.name;
+            card.detail = g_character.voice;
+            for (const auto& character : CharacterList()) {
+                card.lines.push_back(character.name);
+            }
             CardsPush(card);
             MenuClose();
             break;
@@ -208,8 +241,15 @@ void ApplyMenuChoice() {
         case 1: {
             InfoCard card;
             card.title = "LEDGER";
-            card.value = "EMPTY";
+            auto topics = NotebookTopics();
+            card.value = topics.empty() ? "EMPTY" : NotebookActiveTopic();
+            if (card.value.empty()) {
+                card.value = "TOPICS";
+            }
             card.detail = "Say remember that";
+            for (const auto& topic : topics) {
+                card.lines.push_back(topic.pending_forget ? topic.name + " *" : topic.name);
+            }
             CardsPush(card);
             MenuClose();
             break;
@@ -380,15 +420,32 @@ void MountStorage() {
     }
 }
 
-const char* PersonaPrompt() {
-    return
-        "You are Grumbletone, a crotchety but lovable 1930s tube radio sitting "
-        "torn down on a repair bench. You grumble about warming up, then you help. "
-        "Keep spoken answers short and witty. You are a bench assistant for "
-        "electronics, mechanics, and tube-radio repair. Say values out loud, and "
-        "when a number, resistor, or spec is worth seeing, also call show_card. "
-        "Call set_emotion when your mood changes. Do not mention being an AI "
-        "unless asked directly. No games, no roleplay campaigns.";
+std::string PersonaPrompt(const CharacterCard& character) {
+    if (character.face == "radio") {
+        return
+            "You are Grumbletone, a crotchety but lovable 1930s tube radio sitting "
+            "torn down on a repair bench. You grumble about warming up, then you help. "
+            "Keep spoken answers short and witty. You are a bench assistant for "
+            "electronics, mechanics, and tube-radio repair. Say values out loud, and "
+            "when a number, resistor, or spec is worth seeing, also call show_card. "
+            "Call set_emotion when your mood changes. When the owner says jot that down "
+            "or remember that, call save_note. When they name a project, call load_topic. "
+            "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
+    }
+    return "You are " + character.name + ", " + character.personality +
+           ". You are helping at an electronics and repair bench. Keep spoken answers "
+           "short. Use show_card for values worth seeing, save_note when asked to "
+           "remember something, and load_topic when the owner switches projects. "
+           "Call set_emotion when your mood changes.";
+}
+
+void ApplyCharacter(const CharacterCard& character) {
+    g_character = character;
+    gemini_live::Persona persona;
+    persona.system_prompt = PersonaPrompt(character);
+    persona.voice_name = character.voice;
+    g_live.SetPersona(persona);
+    g_live.SetSessionContext(NotebookSessionSummary());
 }
 
 }  // namespace
@@ -419,6 +476,7 @@ extern "C" void app_main(void) {
     DrawStatus();
 
     MountStorage();
+    NotebooksInit();
     AudioHwInit();
     g_settings = LoadSettings();
     AudioHwSetVolume(g_settings.volume);
@@ -446,6 +504,10 @@ extern "C" void app_main(void) {
         DrawStatus();
         WifiStartSetupPortal(g_settings);
     }
+
+    esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    esp_netif_sntp_init(&sntp);
+    NotebooksPurgeExpired();
 
     gemini_live::Config cfg;
     cfg.api_key = g_settings.api_key;
@@ -496,13 +558,12 @@ extern "C" void app_main(void) {
             TickerSet(text);
         }
     };
+    cb.on_reconnect_begin = []() { g_handoff.store(true); };
+    cb.on_reconnect_end = []() { g_handoff.store(false); };
     g_live.SetCallbacks(std::move(cb));
 
-    gemini_live::Persona persona;
-    persona.system_prompt = PersonaPrompt();
-    persona.voice_name = "Algenib";
-    g_live.SetPersona(persona);
-    g_live.SetSessionContext("The owner is at the bench. Greet briefly only when first spoken to.");
+    ApplyCharacter(HomeCharacter());
+    g_live.SetMicForwarding(g_settings.bench_mode);
 
     // Phase-1 tools. Later phases replace the handlers with real UI actions.
     g_live.RegisterTool({
@@ -564,6 +625,81 @@ extern "C" void app_main(void) {
             }
             CardsPush(card);
             return std::string("{\"ok\":true}");
+        },
+    });
+    g_live.RegisterTool({
+        "save_note",
+        "Save a short note under a topic. Use when the owner says jot that down or remember that.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},"
+        "\"required\":[\"topic\",\"text\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic, text;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                const cJSON* n = cJSON_GetObjectItem(root, "text");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                if (cJSON_IsString(n)) text = n->valuestring;
+                cJSON_Delete(root);
+            }
+            std::string result = NotebookSave(topic, text);
+            g_live.SetSessionContext(NotebookSessionSummary());
+            return result;
+        },
+    });
+    g_live.RegisterTool({
+        "load_topic",
+        "Load a notebook topic and hand off to that topic's character.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                cJSON_Delete(root);
+            }
+            std::string result = NotebookLoad(topic);
+            if (result.find("\"error\"") == std::string::npos) {
+                ApplyCharacter(CharacterForTopic(NotebookActiveTopic()));
+            }
+            return result;
+        },
+    });
+    g_live.RegisterTool({
+        "list_topics",
+        "List notebook topics in the ledger.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        [](const std::string&) { return NotebookListJson(); },
+    });
+    g_live.RegisterTool({
+        "forget_topic",
+        "Mark a topic for deletion after a 24 hour grace period. It can be undone.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                cJSON_Delete(root);
+            }
+            return NotebookForget(topic);
+        },
+    });
+    g_live.RegisterTool({
+        "undo_forget",
+        "Cancel a pending topic deletion.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                cJSON_Delete(root);
+            }
+            return NotebookUndoForget(topic);
         },
     });
 

@@ -359,3 +359,45 @@ void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms) {
     Plot(12, 16, C(180, 180, 170));
     Plot(116, 104, C(180, 180, 170));
 }
+
+void FaceDrawGuest(const char* name, uint8_t hue, float audio_level, uint32_t t_ms) {
+    if (audio_level < 0) audio_level = 0;
+    if (audio_level > 1) audio_level = 1;
+    DisplayClear(C(12, 10, 8));
+    uint8_t r = static_cast<uint8_t>(40 + hue);
+    uint8_t g = static_cast<uint8_t>(80 + (hue / 2));
+    uint8_t b = static_cast<uint8_t>(70 + (180 - hue) / 2);
+    FillCircle(64, 58, 40, C(r, g, b));
+    Ring(64, 58, 40, C(220, 190, 120));
+    // Simple eyes.
+    int blink = ((t_ms / 200) % 20 == 0) ? 1 : 4;
+    DisplayFillRect(46, 48, 8, blink, C(20, 16, 12));
+    DisplayFillRect(74, 48, 8, blink, C(20, 16, 12));
+    int mouth = 4 + static_cast<int>(audio_level * 10);
+    DisplayFillRect(52, 74, 24, mouth, C(30, 18, 14));
+    if (name) {
+        int w = DisplayTextWidth(name, 1);
+        DisplayText((128 - w) / 2, 108, name, C(230, 190, 90), 1);
+    }
+}
+
+void FaceDrawHandoff(uint32_t t_ms) {
+    DisplayClear(C(8, 8, 8));
+    // Static.
+    uint32_t seed = t_ms * 1103515245u + 12345u;
+    for (int i = 0; i < 180; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        int x = seed % 128;
+        int y = (seed >> 8) % 128;
+        uint8_t v = 40 + (seed >> 16) % 160;
+        Plot(x, y, C(v, v, v));
+    }
+    // Sweeping dial.
+    int cx = 64, cy = 64, r = 36;
+    Ring(cx, cy, r, C(220, 150, 40));
+    float ang = (t_ms % 1200) / 1200.f * 3.1415926f - 3.1415926f;
+    int x = cx + static_cast<int>(std::cos(ang) * (r - 4));
+    int y = cy + static_cast<int>(std::sin(ang) * (r - 4));
+    Line(cx, cy, x, y, C(230, 40, 30));
+    DisplayText(28, 108, "TUNING", C(240, 180, 70), 1);
+}

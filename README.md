@@ -1,3 +1,124 @@
-# New repo
+# Grumbletone
 
-This repo was created by a Cursor cloud agent.
+Pocket bench-buddy firmware for the AIPI Lite. Grumbletone is a crotchety tube radio that talks straight to Google's Gemini Live API over Wi-Fi. There is no PC relay and no vendor cloud.
+
+The board is an ESP32-S3-WROOM-1 N16R8 with an ES8311 codec, a 128x128 SPI LCD, two buttons, and a LiPo. Pin numbers and the ES8311 bring-up sequence follow the MIT-licensed [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) AIPI Lite board definition.
+
+This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi is a multi-board cloud client: Opus to a relay, OTA activation, and an emoji UI. Grumbletone keeps the proven hardware map and replaces the server protocol with a board-agnostic Gemini Live component.
+
+## What it does
+
+- Push-to-talk Gemini Live audio: 16 kHz PCM up, 24 kHz PCM down.
+- Default model `gemini-live-1`, editable on the setup page.
+- Session resumption, context-window compression, and reconnect after `goAway`.
+- Barge-in: tap the right button while it is talking to interrupt and listen.
+- Procedural radio face with moods, plus `set_emotion`.
+- Info cards, including resistor color bands, and an optional subtitle ticker.
+- Notebook ledger in a 4 MB SPIFFS partition. Google Drive sync is not in this build; notes are Markdown and JSON so they can sync later.
+- Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
+
+Bench mode is hands-free listening with Gemini's own voice activity detection. A trained wake-word model is not bundled.
+
+## Controls
+
+| Action | What it does |
+| --- | --- |
+| Right tap | Start talking. Tap again to send. While it is speaking, tap to interrupt and listen. |
+| Left tap | Flip through the last 20 info cards. In the menu, move to the next item. |
+| Left hold, about 1 s | Dismiss a card, leave the menu, or leave the volume screen. |
+| Left hold, 3 s | Power off on battery. The left button is also the power button. |
+| Both buttons, about 1 s | Open the menu. If pocket lock is on, this unlocks. |
+
+Menu items: Characters, Ledger, Subtitles, Bench mode, Volume, Wi-Fi setup, Pocket lock.
+
+Right button is GPIO42. Left button is GPIO1. The module BOOT button under the back cover is GPIO0 and is only for the ROM bootloader. Holding the side buttons does not matter for flashing.
+
+## First boot
+
+1. Back up the stock flash first. See [Flashing](#flashing).
+2. Flash `release/grumbletone-aipi-lite-merged.bin` at address `0x0`.
+3. The screen shows `SETUP` and an access point named `Grumbletone-XXXX`.
+4. Join that open network from a phone or laptop.
+5. Open `http://192.168.4.1`.
+6. Enter the Wi-Fi name, Wi-Fi password, and a Gemini API key. The model field can stay `gemini-live-1`.
+7. Save. The device reboots, joins Wi-Fi, and waits on the radio face.
+8. Tap the right button, speak, tap again.
+
+The key and Wi-Fi password are stored in NVS on the device. They are not compiled into the firmware.
+
+To change Wi-Fi or the key later, open the menu and choose Wi-Fi setup. Leave the key field blank to keep the key already stored.
+
+## Key safety
+
+Use a dedicated Gemini API key with a spending cap. Do not paste a key that also unlocks billing, mail, or other Google projects. Anyone who can open the setup page while the device is in setup mode can replace the stored key, so do setup on a network you control and leave setup when you are done.
+
+The firmware never logs the key.
+
+## Build
+
+Needs ESP-IDF 6.1.
+
+```bash
+. /path/to/esp-idf/export.sh
+idf.py set-target esp32s3
+idf.py build
+idf.py merge-bin -o release/grumbletone-aipi-lite-merged.bin
+```
+
+The app image is about 1.1 MB and fits the 4 MB factory partition. Notebooks use the 4 MB `storage` partition.
+
+## Flashing
+
+Use Chrome or Edge and a data USB-C cable. The AIPI Lite shows up as the ESP32-S3 native USB serial device. A button hold is not normally required.
+
+### Back up the stock flash first
+
+```bash
+esptool.py --chip esp32s3 read_flash 0 0x1000000 aipi_factory.bin
+```
+
+Keep `aipi_factory.bin` somewhere safe. It is the whole 16 MB flash.
+
+### Browser flasher
+
+1. Open [Espressif esptool-js](https://espressif.github.io/esptool-js/) in Chrome.
+2. Click Connect and pick the serial port.
+3. Set flash address to `0x0`.
+4. Choose `grumbletone-aipi-lite-merged.bin`.
+5. Click Program and wait for the write to finish.
+6. Reset or replug the board.
+
+### esptool
+
+```bash
+esptool.py --chip esp32s3 --baud 460800 write_flash 0x0 release/grumbletone-aipi-lite-merged.bin
+```
+
+### Restore the stock flash
+
+```bash
+esptool.py --chip esp32s3 write_flash 0x0 aipi_factory.bin
+```
+
+## First hardware checks
+
+This build was compiled, not run on the board. On first boot, check:
+
+- The picture is upright and the colors are not swapped. The panel init follows xiaozhi's ST7789 setup: swap XY, mirror X, BGR. One community dump called the panel ST7735. If the screen is noise, that init is the first thing to revisit.
+- Right button talks, left button flips cards.
+- Speaker and mic both work. The codec runs at 24 kHz; mic audio is resampled to 16 kHz for Gemini.
+- On battery, the unit stays on. GPIO10 is the power-hold latch and is driven high at boot.
+- GPIO8 reports USB present. It is not a fuel gauge.
+
+## Test first
+
+1. Setup portal, then a short spoken question.
+2. Ask for a resistor value and confirm a card appears. Left tap flips cards, left hold dismisses.
+3. Both buttons open the menu. Toggle subtitles and pocket lock.
+4. Say "jot that down" on a named topic, then "let's work on" that topic and watch for the tuning handoff.
+
+## Layout
+
+- `components/gemini_live/` — Gemini Live protocol. No board or UI headers.
+- `main/` — AIPI Lite hardware, face, cards, menu, notebooks.
+- `release/grumbletone-aipi-lite-merged.bin` — flash at `0x0`.

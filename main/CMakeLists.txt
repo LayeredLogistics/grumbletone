@@ -8,6 +8,7 @@ idf_component_register(
         "face.cc"
         "cards.cc"
         "menu.cc"
+        "notebooks.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live
@@ -29,5 +30,6 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_ledc
         esp_hw_support
+        esp_netif
         lwip
 )
