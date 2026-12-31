@@ -435,6 +435,7 @@ def draw_ticker(cv, t_ms, text):
 MENU = [
     "CHARACTERS",
     "LEDGER",
+    "TOOLS",
     "SUBTITLES",
     "BENCH MODE",
     "VOLUME",
@@ -448,12 +449,16 @@ def draw_menu(cv, selected):
     cv.fill_rect(3, 3, 122, 122, C(56, 38, 18))
     cv.fill_rect(6, 6, 116, 116, C(12, 10, 8))
     cv.text(14, 10, "MENU", C(230, 180, 70), 1)
-    for i, item in enumerate(MENU):
-        y = 24 + i * 13
+    first = 0 if selected < 7 else selected - 6
+    for row in range(7):
+        i = first + row
+        if i >= len(MENU):
+            break
+        y = 24 + row * 13
         color = C(80, 220, 90) if i == selected else C(210, 180, 110)
         if i == selected:
             cv.text(10, y, ">", color, 1)
-        cv.text(20, y, item, color, 1)
+        cv.text(20, y, MENU[i], color, 1)
 
 
 def draw_handoff(cv, t_ms):

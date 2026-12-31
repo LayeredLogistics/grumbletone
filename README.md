@@ -30,7 +30,7 @@ Bench mode uses the free ESP-SR wake word "Hi ESP" (`wn9_hiesp`). Say "Hi ESP", 
 | Left hold, 3 s | Power off on battery. The left button is also the power button. |
 | Both buttons, about 1 s | Open the menu. If pocket lock is on, this unlocks. |
 
-Menu items: Characters, Ledger, Subtitles, Bench mode, Volume, Wi-Fi setup, Pocket lock.
+Menu items: Characters, Ledger, Tools, Subtitles, Bench mode, Volume, Wi-Fi setup, Pocket lock. Tools work with no Wi-Fi and no key: resistor bands, Ohm's law, unit conversion, capacitor codes, and a queued note for the next online session.
 
 Right button is GPIO42. Left button is GPIO1. The module BOOT button under the back cover is GPIO0 and is only for the ROM bootloader. Holding the side buttons does not matter for flashing.
 
@@ -105,7 +105,7 @@ esptool.py --chip esp32s3 write_flash 0x0 aipi_factory.bin
 
 ## If something fails
 
-A missing Wi-Fi name or API key opens the setup portal. It does not reboot in a loop.
+A missing Wi-Fi name or API key opens the setup portal. It does not reboot in a loop. If the saved network is down, the radio stays usable offline and the menu Tools still work.
 
 A failed Gemini connection, a rejected key, or a dropped link shows the popped-tube error face and a short hint. Tap the right button to try again.
 

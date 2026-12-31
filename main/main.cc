@@ -5,6 +5,7 @@
 #include "face.h"
 #include "menu.h"
 #include "notebooks.h"
+#include "offline.h"
 #include "pins.h"
 #include "settings_store.h"
 #include "sketch.h"
@@ -216,6 +217,7 @@ void TalkTask(void*) {
             } else {
                 g_talking.store(true);
                 SetStatus("LISTEN");
+                OfflineClearNotes();
             }
         } else if (cmd == kTalkEnd) {
             g_live.EndTalk();
@@ -295,6 +297,11 @@ void DrawStatus() {
         DisplayFlush();
         return;
     }
+    if (OfflineActive()) {
+        OfflineDraw();
+        DisplayFlush();
+        return;
+    }
     if (MenuIsOpen()) {
         MenuDraw();
         DisplayFlush();
@@ -345,7 +352,8 @@ void DrawStatus() {
         if (g_subs.load() && status != "SETUP" && status != "WIFI" && status != "WARMING") {
             TickerDraw(t);
         }
-        if (status == "SETUP" || status == "WIFI" || status == "WARMING" || !g_subs.load()) {
+        if (status == "SETUP" || status == "WIFI" || status == "WARMING" || status == "OFFLINE" ||
+            !g_subs.load()) {
             FaceDrawBanner(status.c_str());
         }
     }
@@ -397,81 +405,94 @@ void UiTask(void*) {
 }
 
 void ApplyMenuChoice() {
-    switch (MenuSelected()) {
-        case 0: {  // Characters
-            InfoCard card;
-            card.title = "CHARACTERS";
-            {
-                std::lock_guard<std::mutex> lock(g_ui_mu);
-                card.value = g_character.name;
-                card.detail = g_character.voice;
-            }
-            for (const auto& character : CharacterList()) {
-                card.lines.push_back(character.name);
-            }
-            CardsPush(card);
-            MenuClose();
-            break;
+    const char* item = MenuSelectedName();
+    if (strcmp(item, "TOOLS") == 0) {
+        MenuClose();
+        OfflineOpen();
+        return;
+    }
+    if (strcmp(item, "CHARACTERS") == 0) {
+        InfoCard card;
+        card.title = "CHARACTERS";
+        {
+            std::lock_guard<std::mutex> lock(g_ui_mu);
+            card.value = g_character.name;
+            card.detail = g_character.voice;
         }
-        case 1: {
-            InfoCard card;
-            card.title = "LEDGER";
-            auto topics = NotebookTopics();
-            card.value = topics.empty() ? "EMPTY" : NotebookActiveTopic();
-            if (card.value.empty()) {
-                card.value = "TOPICS";
-            }
-            card.detail = "Say remember that";
-            for (const auto& topic : topics) {
-                card.lines.push_back(topic.pending_forget ? topic.name + " *" : topic.name);
-            }
-            CardsPush(card);
-            MenuClose();
-            break;
+        for (const auto& character : CharacterList()) {
+            card.lines.push_back(character.name);
         }
-        case 2:
-            g_settings.subtitles = !g_settings.subtitles;
-            g_subs.store(g_settings.subtitles);
-            SaveSettings(g_settings);
-            if (!g_settings.subtitles) {
-                TickerClear();
-            }
-            break;
-        case 3:
-            g_settings.bench_mode = !g_settings.bench_mode;
-            g_bench.store(g_settings.bench_mode);
-            SaveSettings(g_settings);
-            g_live.SetInputMode(g_settings.bench_mode ? gemini_live::InputMode::kOpenMic
-                                                      : gemini_live::InputMode::kPushToTalk);
-            if (g_settings.bench_mode && WakeWordReady()) {
-                ArmBenchWake();
-            } else {
-                g_wake_armed.store(false);
-                g_wake_session.store(false);
-                g_live.SetMicForwarding(g_settings.bench_mode);
-            }
-            break;
-        case 4:
-            MenuClose();
-            g_volume_mode.store(true);
-            break;
-        case 5:
-            MenuClose();
-            SetStatus("SETUP");
-            WifiStartSetupPortal(g_settings);
-            break;
-        case 6:
-            g_locked.store(true);
-            MenuClose();
-            break;
-        default:
-            break;
+        CardsPush(card);
+        MenuClose();
+        return;
+    }
+    if (strcmp(item, "LEDGER") == 0) {
+        InfoCard card;
+        card.title = "LEDGER";
+        auto topics = NotebookTopics();
+        card.value = topics.empty() ? "EMPTY" : NotebookActiveTopic();
+        if (card.value.empty()) {
+            card.value = "TOPICS";
+        }
+        card.detail = "Say remember that";
+        for (const auto& topic : topics) {
+            card.lines.push_back(topic.pending_forget ? topic.name + " *" : topic.name);
+        }
+        CardsPush(card);
+        MenuClose();
+        return;
+    }
+    if (strcmp(item, "SUBTITLES") == 0) {
+        g_settings.subtitles = !g_settings.subtitles;
+        g_subs.store(g_settings.subtitles);
+        SaveSettings(g_settings);
+        if (!g_settings.subtitles) {
+            TickerClear();
+        }
+        return;
+    }
+    if (strcmp(item, "BENCH MODE") == 0) {
+        g_settings.bench_mode = !g_settings.bench_mode;
+        g_bench.store(g_settings.bench_mode);
+        SaveSettings(g_settings);
+        g_live.SetInputMode(g_settings.bench_mode ? gemini_live::InputMode::kOpenMic
+                                                  : gemini_live::InputMode::kPushToTalk);
+        if (g_settings.bench_mode && WakeWordReady()) {
+            ArmBenchWake();
+        } else {
+            g_wake_armed.store(false);
+            g_wake_session.store(false);
+            g_live.SetMicForwarding(g_settings.bench_mode);
+        }
+        return;
+    }
+    if (strcmp(item, "VOLUME") == 0) {
+        MenuClose();
+        g_volume_mode.store(true);
+        return;
+    }
+    if (strcmp(item, "WIFI SETUP") == 0) {
+        MenuClose();
+        SetStatus("SETUP");
+        WifiStartSetupPortal(g_settings);
+        return;
+    }
+    if (strcmp(item, "POCKET LOCK") == 0) {
+        g_locked.store(true);
+        MenuClose();
     }
 }
 
 void StartTalk() {
     if (g_locked.load() || g_talk_q == nullptr) {
         return;
+    }
+    if (!WifiIsConnected() || g_settings.api_key.empty()) {
+        SetStatus("OFFLINE", "Menu TOOLS work");
+        return;
+    }
+    if (!OfflineNotesSummary().empty()) {
+        g_live.SetSessionContext(NotebookSessionSummary());
     }
     if (g_live.state() == gemini_live::State::kSpeaking) {
         g_interrupt.store(true);
@@ -535,6 +556,8 @@ void ControlTask(void*) {
             if (!g_locked.load()) {
                 if (g_volume_mode.load()) {
                     g_volume_mode.store(false);
+                } else if (OfflineActive()) {
+                    OfflineClose();
                 } else if (MenuIsOpen()) {
                     MenuClose();
                 } else if (CardsVisible()) {
@@ -559,6 +582,8 @@ void ControlTask(void*) {
                     }
                     AudioHwSetVolume(g_settings.volume);
                     SaveSettings(g_settings);
+                } else if (OfflineActive()) {
+                    OfflineLeftTap();
                 } else if (MenuIsOpen()) {
                     MenuMove();
                 } else {
@@ -581,6 +606,8 @@ void ControlTask(void*) {
                     }
                     AudioHwSetVolume(g_settings.volume);
                     SaveSettings(g_settings);
+                } else if (OfflineActive()) {
+                    OfflineRightTap();
                 } else if (MenuIsOpen()) {
                     ApplyMenuChoice();
                 } else if (!g_talking.load()) {
@@ -684,6 +711,7 @@ extern "C" void app_main(void) {
 
     MountStorage();
     NotebooksInit();
+    OfflineInit();
     if (!BatteryInit()) {
         ESP_LOGW(TAG, "battery sense unavailable");
     }
@@ -727,12 +755,12 @@ extern "C" void app_main(void) {
     if (display_ok) {
         DrawStatus();
     }
-    if (!WifiConnect(g_settings, 20000)) {
-        SetStatus("SETUP", "Wi-Fi failed. Opening setup");
+    bool online = WifiConnect(g_settings, 20000);
+    if (!online) {
+        SetStatus("OFFLINE", "Menu TOOLS work");
         if (display_ok) {
             DrawStatus();
         }
-        WifiStartSetupPortal(g_settings);
     }
 
     esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
@@ -814,6 +842,9 @@ extern "C" void app_main(void) {
     g_live.SetCallbacks(std::move(cb));
 
     ApplyCharacter(HomeCharacter());
+    if (online) {
+        OfflineClearNotes();
+    }
     if (g_settings.bench_mode && WakeWordReady()) {
         g_live.SetInputMode(gemini_live::InputMode::kOpenMic);
         ArmBenchWake();

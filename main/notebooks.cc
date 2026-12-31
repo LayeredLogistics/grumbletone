@@ -402,8 +402,18 @@ std::string NotebookSessionSummary() {
             out += notes;
         }
     }
-    if (out.size() > 1400) {
-        out.resize(1400);
+    FILE* queued = fopen("/store/offline_notes.txt", "r");
+    if (queued) {
+        out += "\nQueued offline notes to check now:\n";
+        char buf[80];
+        while (fgets(buf, sizeof(buf), queued)) {
+            out += "- ";
+            out += buf;
+        }
+        fclose(queued);
+    }
+    if (out.size() > 1600) {
+        out.resize(1600);
     }
     return out;
 }

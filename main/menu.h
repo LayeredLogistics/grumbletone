@@ -17,6 +17,7 @@ bool MenuIsOpen();
 void MenuMove();     // left tap
 void MenuActivate(); // right tap
 void MenuDraw();
+const char* MenuSelectedName();
 
 // Returns true if the menu consumed the action and the caller should not talk.
 bool MenuVolumeStep(int delta);
