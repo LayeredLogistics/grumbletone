@@ -634,13 +634,14 @@ void StartTalk() {
         SetStatus("OFFLINE", "Menu TOOLS work");
         return;
     }
+    DrivePollInbox();
     std::string notice = DriveTakeNotice();
     if (!OfflineNotesSummary().empty() || !notice.empty()) {
         std::string context = NotebookSessionSummary();
         if (!notice.empty()) {
-            context += "\nA Drive inbox note arrived for ";
+            context += "\n";
             context += notice;
-            context += ". Mention it briefly.";
+            context += ". Say that in one short sentence.";
         }
         g_live.SetSessionContext(context);
     }
@@ -822,7 +823,8 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "today, call daily_recap and summarize it. House rule: at the end of a "
             "work session, or when a fix lands, call write_outbox with the project, "
             "what was done, what is next, and what to check, then grumble about the "
-            "paperwork. If the owner says file a bug report, call file_bug_report. "
+            "paperwork. If the owner says tell a named assistant something, call "
+            "tell_assistant. If the owner says file a bug report, call file_bug_report. "
             "If a project is finished, call mark_done. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
     }
@@ -1441,6 +1443,24 @@ extern "C" void app_main(void) {
                 cJSON_Delete(root);
             }
             return DriveWriteOutbox(project, done, next, check);
+        },
+    });
+    g_live.RegisterTool({
+        "tell_assistant",
+        "Write a dictated message for a named project's assistant to Grumbletone/<topic>/OUTBOX.md.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},"
+        "\"required\":[\"topic\",\"message\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic, message;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                const cJSON* m = cJSON_GetObjectItem(root, "message");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                if (cJSON_IsString(m)) message = m->valuestring;
+                cJSON_Delete(root);
+            }
+            return DriveTellAssistant(topic, message);
         },
     });
     g_live.RegisterTool({

@@ -17,3 +17,5 @@ std::string DriveTakeNotice();
 std::string DriveWriteBug(const std::string& topic, const std::string& error_text);
 std::string DriveWriteOutbox(const std::string& project, const std::string& done,
                              const std::string& next, const std::string& check);
+std::string DriveTellAssistant(const std::string& topic, const std::string& message);
+void DrivePollInbox();

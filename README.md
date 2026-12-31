@@ -23,7 +23,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Session transcripts: each talk saves the input and output text as Markdown under the active topic, with a size cap.
 - Notebook ledger in a 4 MB SPIFFS partition.
 - Optional Google Drive sync with the `drive.file` scope only. Notebooks, readings, parts, the ledger, and transcripts go to a `Grumbletone` folder. A bug report writes `BUG-<date>-<topic>.md`.
-- Shared Drive mail: assistants append to `Grumbletone/INBOX.md`, and Grumbletone writes wrap-ups to `Grumbletone/OUTBOX.md`.
+- Shared Drive mail: assistants append to `Grumbletone/INBOX.md` or a topic `INBOX.md`. Dictated messages go to `Grumbletone/<topic>/OUTBOX.md`. Wrap-ups go to `Grumbletone/OUTBOX.md`.
 - Idle antics: when left alone he sometimes dozes, tunes, fiddles the knobs, or mutters. The sounds are local. He does not open a Gemini session on his own.
 - Quiet hours, default 10 PM to 7 AM America/New_York, set on the setup page. Volume drops, tubes dim, and idle antics stay silent.
 - Mood memory: early morning, errors, and a low battery make him crankier. A finished timer or `mark_done` cheers him up. The mood feeds the prompt and the idle face.
@@ -153,7 +153,7 @@ Use this list on the board. The firmware was compiled here and has not been run 
 9. Add a part, then ask whether it is on hand.
 10. Ask what we did today and confirm the recap mentions the note or reading.
 11. After a short talk, the topic transcript should contain the spoken text once the turn ends.
-12. If Drive is linked, say "file a bug report" and confirm a `BUG-` file appears in the `Grumbletone` folder after the next sync.
+12. If Drive is linked, say "file a bug report" and confirm a `BUG-` file appears in the `Grumbletone` folder after the next sync. Say "tell the Tankard bot" a short message and confirm `Grumbletone/Tankard/OUTBOX.md` gets the entry.
 13. Confirm the dial shows a battery number, and that Tools still work with Wi-Fi down.
 14. After this layout change, flash the merged image at `0x0`. A later update can use the HTTPS URL and the Update menu item.
 
@@ -177,9 +177,11 @@ Drive sync is optional. The firmware never ships an OAuth client id or secret.
 
 The device asks only for `drive.file`, so it can see files it created. Sync runs in the background, retries with backoff, and does not block talking.
 
-At link time the device creates `Grumbletone/INBOX.md` and `Grumbletone/OUTBOX.md`. Each topic also gets a folder such as `Grumbletone/Tankard/` with `notes.md`, `readings.json`, and `transcript.md`.
+At link time the device creates `Grumbletone/INBOX.md` and `Grumbletone/OUTBOX.md`. When a topic folder is created, it also creates `Grumbletone/<topic>/INBOX.md` and `Grumbletone/<topic>/OUTBOX.md`. Each topic folder also holds `notes.md`, `readings.json`, and `transcript.md`.
 
-Inbox entries look like this:
+The device can only see files it created, because it uses the `drive.file` scope. Other assistants can still read and edit those files in the owner's Drive.
+
+Assistants append dated entries at the end of an inbox, below `## New`. Root inbox entries need a `Project:` line:
 
 ```
 ## 2026-12-31 20:10
@@ -188,7 +190,33 @@ From: Tankard bot
 The left tread motor is stalling.
 ```
 
-The radio imports new entries into the matching topic notebook, moves them under `## Read`, and mentions a new note at the next session. Outbox wrap-ups use the same dated heading plus `Project:`, `Done:`, `Next:`, and `Check:` lines.
+A topic inbox uses the same dated heading. `Project:` is optional there, because the folder is the project:
+
+```
+## 2026-12-31 20:10
+From: Tankard bot
+The left tread motor is stalling.
+```
+
+The radio polls both inboxes about every two minutes while online, and again at session start. It imports new entries into the matching notebook and moves them under `## Read`. The next session mentions the note, for example "Tankard's bot left you a note."
+
+A dictated message, such as "tell the Tankard bot the left tread motor is stalling", is written to `Grumbletone/Tankard/OUTBOX.md`:
+
+```
+## 2026-12-31 20:15
+To: Tankard bot
+The left tread motor is stalling.
+```
+
+Session wrap-ups stay in the root `Grumbletone/OUTBOX.md`:
+
+```
+## 2026-12-31 20:40
+Project: Tankard
+Done: replaced the left tread fuse
+Next: retest the motor under load
+Check: fuse holder tension
+```
 
 ## OTA updates
 

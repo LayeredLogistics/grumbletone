@@ -15,11 +15,13 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define TAG "drive"
@@ -43,6 +45,7 @@ std::string g_notice;
 bool g_link = false;
 bool g_link_ui = false;
 bool g_sync = false;
+bool g_inbox = false;
 int g_poll_s = 5;
 int64_t g_link_deadline_us = 0;
 int64_t g_next_poll_us = 0;
@@ -348,18 +351,44 @@ const char* kInboxHeader =
     "# Grumbletone inbox\n"
     "House rule: at the end of a work session, or when a fix lands, Grumbletone writes a short "
     "wrap-up to Grumbletone/OUTBOX.md for the owner's other assistants.\n"
-    "Append a dated entry. Include a Project: line so the radio can file it.\n"
+    "Append a dated entry at the end of this file, below ## New. Include a Project: line so the "
+    "radio can file it in the matching notebook.\n"
+    "The radio moves filed notes under ## Read.\n"
     "\n"
     "## 2026-01-01 00:00\n"
     "Project: example\n"
     "From: assistant name\n"
     "The note goes here.\n"
     "\n"
-    "## Read\n";
+    "## Read\n"
+    "\n"
+    "## New\n";
 
 const char* kOutboxHeader =
     "# Grumbletone outbox\n"
     "Grumbletone appends wrap-ups here, tagged with a Project: line.\n";
+
+std::string TopicInboxHeader(const std::string& topic) {
+    return "# " + topic +
+           " inbox\n"
+           "Append a dated entry at the end of this file, below ## New. "
+           "Project: is optional; this folder is the project.\n"
+           "The radio moves filed notes under ## Read.\n"
+           "\n"
+           "## 2026-01-01 00:00\n"
+           "From: assistant name\n"
+           "The note goes here.\n"
+           "\n"
+           "## Read\n"
+           "\n"
+           "## New\n";
+}
+
+std::string TopicOutboxHeader(const std::string& topic) {
+    return "# " + topic +
+           " outbox\n"
+           "Grumbletone writes messages the owner dictated for this project's assistant.\n";
+}
 
 void EnsureMailbox(const std::string& root) {
     if (FindFile("INBOX.md", root, "").empty()) {
@@ -367,6 +396,15 @@ void EnsureMailbox(const std::string& root) {
     }
     if (FindFile("OUTBOX.md", root, "").empty()) {
         UploadText("", "OUTBOX.md", root, "text/markdown", kOutboxHeader);
+    }
+}
+
+void EnsureTopicMailbox(const std::string& folder, const std::string& topic) {
+    if (FindFile("INBOX.md", folder, "").empty()) {
+        UploadText("", "INBOX.md", folder, "text/markdown", TopicInboxHeader(topic));
+    }
+    if (FindFile("OUTBOX.md", folder, "").empty()) {
+        UploadText("", "OUTBOX.md", folder, "text/markdown", TopicOutboxHeader(topic));
     }
 }
 
@@ -391,70 +429,233 @@ std::string Download(const std::string& file_id) {
     return res.body;
 }
 
-void ImportInbox(const std::string& root) {
-    std::string id = FindFile("INBOX.md", root, "");
+std::string FieldLine(const std::string& entry, const char* key) {
+    size_t p = entry.find(key);
+    if (p == std::string::npos) {
+        return {};
+    }
+    size_t line = entry.find('\n', p);
+    std::string value = entry.substr(p + strlen(key),
+                                     (line == std::string::npos ? entry.size() : line) - p - strlen(key));
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+        value.erase(value.begin());
+    }
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\r')) {
+        value.pop_back();
+    }
+    return value;
+}
+
+std::string NotePhrase(const std::string& entry, const std::string& project) {
+    if (!project.empty() && project != "home") {
+        return project + "'s bot left you a note";
+    }
+    std::string from = FieldLine(entry, "From:");
+    if (!from.empty() && from != "assistant name") {
+        return from + " left you a note";
+    }
+    return "A bot left you a note";
+}
+
+size_t FindHeading(const std::string& text, const char* heading) {
+    if (text.rfind(heading, 0) == 0) {
+        return 0;
+    }
+    size_t at = text.find(std::string("\n") + heading);
+    return at == std::string::npos ? std::string::npos : at + 1;
+}
+
+bool ExampleEntry(const std::string& entry) {
+    return entry.find("Project: example") != std::string::npos ||
+           entry.find("From: assistant name") != std::string::npos;
+}
+
+std::vector<std::string> CollectEntries(const std::string& region) {
+    std::vector<std::string> entries;
+    size_t pos = 0;
+    while (pos < region.size()) {
+        size_t start = region.find("## ", pos);
+        if (start == std::string::npos) {
+            break;
+        }
+        if (start > 0 && region[start - 1] != '\n') {
+            pos = start + 3;
+            continue;
+        }
+        size_t next = region.find("\n## ", start + 3);
+        std::string entry = region.substr(start, (next == std::string::npos ? region.size() : next) - start);
+        pos = next == std::string::npos ? region.size() : next + 1;
+        if (entry.rfind("## Read", 0) == 0 || entry.rfind("## New", 0) == 0) {
+            continue;
+        }
+        while (!entry.empty() && (entry.back() == '\n' || entry.back() == '\r')) {
+            entry.pop_back();
+        }
+        if (!entry.empty()) {
+            entries.push_back(entry);
+        }
+    }
+    return entries;
+}
+
+std::string InboxHeaderOnly(const std::string& text) {
+    std::string header;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t line_end = text.find('\n', pos);
+        std::string line = text.substr(pos, (line_end == std::string::npos ? text.size() : line_end) - pos);
+        if (line.rfind("## Read", 0) == 0 || line.rfind("## New", 0) == 0) {
+            break;
+        }
+        if (line.rfind("## ", 0) == 0) {
+            size_t next = text.find("\n## ", pos + 3);
+            std::string entry = text.substr(pos, (next == std::string::npos ? text.size() : next) - pos);
+            if (!ExampleEntry(entry)) {
+                break;
+            }
+            header += entry;
+            if (!header.empty() && header.back() != '\n') {
+                header.push_back('\n');
+            }
+            if (next == std::string::npos) {
+                break;
+            }
+            pos = next + 1;
+            continue;
+        }
+        header += line;
+        header.push_back('\n');
+        if (line_end == std::string::npos) {
+            break;
+        }
+        pos = line_end + 1;
+    }
+    return header;
+}
+
+std::string JoinEntries(const std::vector<std::string>& entries) {
+    std::string out;
+    for (const auto& entry : entries) {
+        out += entry;
+        out.push_back('\n');
+    }
+    return out;
+}
+
+std::string EntryKey(const std::string& folder, const std::string& entry) {
+    uint64_t hash = 1469598103934665603ULL;
+    auto mix = [&](const std::string& text) {
+        for (unsigned char c : text) {
+            hash ^= c;
+            hash *= 1099511628211ULL;
+        }
+        hash ^= 0xff;
+        hash *= 1099511628211ULL;
+    };
+    mix(folder);
+    mix(entry);
+    char buf[20];
+    snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(hash));
+    return buf;
+}
+
+bool EntrySeen(const std::string& key) {
+    std::string seen = ReadFile("/store/inbox_seen.txt");
+    return seen.find(key) != std::string::npos;
+}
+
+void RememberSeen(const std::string& key) {
+    if (EntrySeen(key)) {
+        return;
+    }
+    std::string seen = ReadFile("/store/inbox_seen.txt");
+    seen += key;
+    seen.push_back('\n');
+    if (seen.size() > 8000) {
+        seen = seen.substr(seen.size() - 8000);
+        size_t cut = seen.find('\n');
+        if (cut != std::string::npos) {
+            seen.erase(0, cut + 1);
+        }
+    }
+    WriteFile("/store/inbox_seen.txt", seen);
+}
+
+void RememberNotice(const std::string& phrase) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_notice.empty()) {
+        g_notice = phrase;
+    } else if (g_notice.find("another note") == std::string::npos) {
+        g_notice += ". Another note arrived too";
+    }
+}
+
+void ImportInboxFile(const std::string& folder, const std::string& fallback_topic) {
+    std::string id = FindFile("INBOX.md", folder, "");
     std::string text = Download(id);
     if (text.empty()) {
         return;
     }
-    size_t read_at = text.find("\n## Read");
-    std::string unread = read_at == std::string::npos ? text : text.substr(0, read_at);
-    std::string already = read_at == std::string::npos ? "\n## Read\n" : text.substr(read_at);
-    std::string imported;
-    std::string notice;
-    size_t pos = 0;
-    while (pos < unread.size()) {
-        size_t start = unread.find("\n## ", pos);
-        if (start == std::string::npos) {
-            break;
-        }
-        size_t next = unread.find("\n## ", start + 4);
-        std::string entry = unread.substr(start + 1, (next == std::string::npos ? unread.size() : next) - start - 1);
-        pos = next == std::string::npos ? unread.size() : next;
-        if (entry.find("Project: example") != std::string::npos) {
+    size_t new_at = FindHeading(text, "## New");
+    std::string header = InboxHeaderOnly(text);
+
+    std::vector<std::string> already;
+    std::vector<std::string> unread;
+    for (const auto& entry : CollectEntries(text)) {
+        if (ExampleEntry(entry)) {
             continue;
         }
-        std::string project = "home";
-        size_t p = entry.find("Project:");
-        if (p != std::string::npos) {
-            size_t line = entry.find('\n', p);
-            project = entry.substr(p + 8, (line == std::string::npos ? entry.size() : line) - p - 8);
-            while (!project.empty() && (project.front() == ' ' || project.front() == '\t')) {
-                project.erase(project.begin());
-            }
-            while (!project.empty() && (project.back() == ' ' || project.back() == '\r')) {
-                project.pop_back();
-            }
-        }
-        if (project.empty() || project == "example") {
-            continue;
-        }
-        NotebookSave(project, "Inbox: " + entry);
-        imported += entry;
-        if (!imported.empty() && imported.back() != '\n') {
-            imported.push_back('\n');
-        }
-        if (notice.empty()) {
-            notice = project + " inbox note";
+        if (EntrySeen(EntryKey(folder, entry))) {
+            already.push_back(entry);
+        } else {
+            unread.push_back(entry);
         }
     }
-    if (imported.empty()) {
-        return;
-    }
-    std::string rewritten = std::string(kInboxHeader);
-    // Keep the instructional header, then the read section plus newly imported entries.
-    size_t header_end = rewritten.find("## Read");
-    if (header_end != std::string::npos) {
-        rewritten.resize(header_end);
-    }
-    rewritten += already;
-    if (rewritten.back() != '\n') {
+
+    std::string rewritten = header;
+    if (!rewritten.empty() && rewritten.back() != '\n') {
         rewritten.push_back('\n');
     }
-    rewritten += imported;
-    UploadText(id, "INBOX.md", root, "text/markdown", rewritten);
-    std::lock_guard<std::mutex> lock(g_mu);
-    g_notice = notice;
+    rewritten += "\n## Read\n";
+    rewritten += JoinEntries(already);
+    std::vector<std::pair<std::string, std::string>> filed;
+    for (const auto& entry : unread) {
+        std::string project = FieldLine(entry, "Project:");
+        if (project.empty()) {
+            project = fallback_topic.empty() ? "home" : fallback_topic;
+        }
+        if (project == "example") {
+            continue;
+        }
+        rewritten += entry;
+        rewritten.push_back('\n');
+        filed.push_back({project, entry});
+    }
+    rewritten += "\n## New\n";
+    if (filed.empty()) {
+        if (new_at == std::string::npos) {
+            UploadText(id, "INBOX.md", folder, "text/markdown", rewritten);
+        }
+        return;
+    }
+    if (!UploadText(id, "INBOX.md", folder, "text/markdown", rewritten)) {
+        return;
+    }
+    for (const auto& item : filed) {
+        NotebookSave(item.first, "Inbox: " + item.second);
+        RememberSeen(EntryKey(folder, item.second));
+        RememberNotice(NotePhrase(item.second, item.first));
+    }
+}
+
+void ImportAllInboxes(const std::string& root) {
+    ImportInboxFile(root, "home");
+    for (const auto& topic : NotebookTopics()) {
+        std::string folder = FindFile(topic.name, root, kFolderMime);
+        if (!folder.empty()) {
+            ImportInboxFile(folder, topic.name);
+        }
+    }
 }
 
 bool SyncOnce() {
@@ -476,10 +677,12 @@ bool SyncOnce() {
         if (folder.empty()) {
             continue;
         }
+        EnsureTopicMailbox(folder, topic.name);
         std::string safe = SafeName(topic.name);
         PutFile(folder, "notes.md", "text/markdown", ReadFile("/store/n_" + safe + ".md"));
         PutFile(folder, "readings.json", "application/json", ReadFile("/store/r_" + safe + ".json"));
         PutFile(folder, "transcript.md", "text/markdown", ReadFile("/store/t_" + safe + ".md"));
+        PutFile(folder, "OUTBOX.md", "text/markdown", ReadFile("/store/o_" + safe + ".md"));
     }
     PutFile(root, "home-transcript.md", "text/markdown", ReadFile("/store/t_home.md"));
 
@@ -493,7 +696,19 @@ bool SyncOnce() {
         }
         closedir(dir);
     }
-    ImportInbox(root);
+    ImportAllInboxes(root);
+    return true;
+}
+
+bool PollInboxesOnly() {
+    if (!WifiIsConnected() || !RefreshAccess()) {
+        return false;
+    }
+    std::string root = FindFile("Grumbletone", "", kFolderMime);
+    if (root.empty()) {
+        return SyncOnce();
+    }
+    ImportAllInboxes(root);
     return true;
 }
 
@@ -602,15 +817,20 @@ void PollLink() {
 
 void DriveTask(void*) {
     int64_t next_sync_us = 0;
+    int64_t next_inbox_us = 0;
     while (true) {
         bool link = false;
         bool sync = false;
+        bool inbox = false;
         bool have_device = false;
+        bool linked = false;
         {
             std::lock_guard<std::mutex> lock(g_mu);
             link = g_link;
             sync = g_sync;
+            inbox = g_inbox;
             have_device = !g_device_code.empty();
+            linked = !g_refresh.empty();
         }
         if (link && !have_device) {
             BeginLink();
@@ -618,11 +838,26 @@ void DriveTask(void*) {
             PollLink();
         }
         int64_t now = esp_timer_get_time();
+        if (linked && WifiIsConnected() && now > next_inbox_us) {
+            inbox = true;
+        }
+        if (inbox && !sync && WifiIsConnected()) {
+            bool ok = PollInboxesOnly();
+            std::lock_guard<std::mutex> lock(g_mu);
+            if (ok || g_refresh.empty()) {
+                g_inbox = false;
+                next_inbox_us = now + 2LL * 60 * 1000000;
+            } else {
+                next_inbox_us = now + 30LL * 1000000;
+            }
+        }
         if ((sync || now > next_sync_us) && WifiIsConnected()) {
             bool ok = SyncOnce();
             std::lock_guard<std::mutex> lock(g_mu);
             if (ok) {
                 g_sync = false;
+                g_inbox = false;
+                next_inbox_us = now + 2LL * 60 * 1000000;
                 g_backoff_s = 30;
                 if (!g_link) {
                     g_status = "DRIVE OK";
@@ -669,6 +904,11 @@ void DriveStartLink() {
 void DriveRequestSync() {
     std::lock_guard<std::mutex> lock(g_mu);
     g_sync = true;
+}
+
+void DrivePollInbox() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_inbox = true;
 }
 
 void DriveCancelLinkUi() {
@@ -738,6 +978,32 @@ std::string DriveWriteOutbox(const std::string& project, const std::string& done
         body = body.substr(body.size() - 12000);
     }
     WriteFile(path, body);
+    DriveRequestSync();
+    return "{\"ok\":true}";
+}
+
+std::string DriveTellAssistant(const std::string& topic, const std::string& message) {
+    if (topic.empty() || message.empty()) {
+        return "{\"error\":\"topic and message required\"}";
+    }
+    std::string project = topic;
+    if (project.size() > 4 && (project.compare(project.size() - 4, 4, " bot") == 0 ||
+                               project.compare(project.size() - 4, 4, " Bot") == 0)) {
+        project.resize(project.size() - 4);
+    }
+    std::string path = "/store/o_" + SafeName(project) + ".md";
+    std::string body = ReadFile(path);
+    if (body.empty()) {
+        body = TopicOutboxHeader(project);
+    }
+    body += "\n## " + StampMinute() + "\n";
+    body += "To: " + project + " bot\n";
+    body += message + "\n";
+    if (body.size() > 12000) {
+        body = body.substr(body.size() - 12000);
+    }
+    WriteFile(path, body);
+    NotebookSave(project, "Told assistant: " + message);
     DriveRequestSync();
     return "{\"ok\":true}";
 }
