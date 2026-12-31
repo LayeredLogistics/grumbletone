@@ -26,6 +26,7 @@ std::string NotebookLogReading(const std::string& topic, const std::string& labe
 std::string NotebookRecallReading(const std::string& topic, const std::string& label);
 std::string NotebookCompareReading(const std::string& topic, const std::string& label);
 std::string NotebookTodayText();
+std::string NotebookDailyRecap();
 std::string NotebookLoad(const std::string& topic);
 std::string NotebookListJson();
 std::string NotebookForget(const std::string& topic);

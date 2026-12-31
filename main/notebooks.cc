@@ -474,6 +474,31 @@ std::string NotebookTodayText() {
     return out;
 }
 
+std::string NotebookDailyRecap() {
+    std::string out = "Today ";
+    out += StampNow();
+    out += "\nLedger:\n";
+    auto topics = NotebookTopics();
+    if (topics.empty()) {
+        out += "- none\n";
+    }
+    for (const auto& topic : topics) {
+        out += "- ";
+        out += topic.name;
+        if (!topic.summary.empty()) {
+            out += ": ";
+            out += topic.summary;
+        }
+        out += "\n";
+    }
+    out += "Notebook and readings:\n";
+    out += NotebookTodayText();
+    if (out.size() > 1800) {
+        out.resize(1800);
+    }
+    return out;
+}
+
 std::string NotebookLoad(const std::string& topic) {
     cJSON* root = LoadLedger();
     cJSON* item = FindTopic(root, topic);

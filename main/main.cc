@@ -708,7 +708,8 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "or remember that, call save_note. When they name a project, call load_topic. "
             "When the owner reports a measurement, call log_reading. Use recall_reading "
             "or compare_reading to look a measurement up. Keep the parts drawer with "
-            "add_part, remove_part, and find_part. "
+            "add_part, remove_part, and find_part. When the owner asks what we did "
+            "today, call daily_recap and summarize it. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
     }
     return "You are " + character.name + ", " + character.personality +
@@ -1252,6 +1253,26 @@ extern "C" void app_main(void) {
                 cJSON_Delete(root);
             }
             return PartsFind(query);
+        },
+    });
+    g_live.RegisterTool({
+        "daily_recap",
+        "Summarize today's ledger, notebook lines, readings, and parts changes.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        [](const std::string&) {
+            std::string text = NotebookDailyRecap();
+            std::string parts = PartsTodayText();
+            if (!parts.empty()) {
+                text += "\nParts:\n";
+                text += parts;
+            }
+            cJSON* root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "recap", text.c_str());
+            char* printed = cJSON_PrintUnformatted(root);
+            std::string result = printed ? printed : "{\"recap\":\"\"}";
+            if (printed) cJSON_free(printed);
+            cJSON_Delete(root);
+            return result;
         },
     });
     g_live.RegisterTool({

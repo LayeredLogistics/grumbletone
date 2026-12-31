@@ -19,6 +19,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Walk-me-through mode with `start_steps`. One step per card. Left tap goes next, left hold goes back, and voice can advance or end the steps.
 - Reading log with `log_reading`. Measurements are timestamped into the topic notebook. `recall_reading` and `compare_reading` look them up.
 - Parts on hand with `add_part`, `remove_part`, and `find_part`.
+- Daily recap: ask what we did today. The radio reads the ledger, notebooks, and readings.
 - Notebook ledger in a 4 MB SPIFFS partition. Google Drive sync is not in this build; notes are Markdown and JSON so they can sync later.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
 
@@ -137,6 +138,7 @@ This build was compiled, not run on the board. On first boot, check:
 7. Ask for a three-step walk-me-through. Left tap advances, left hold goes back.
 8. Log a measurement, then ask what the last reading was.
 9. Add a part, then ask whether it is on hand.
+10. Ask what we did today and confirm the recap mentions the note or reading.
 
 ## Layout
 
