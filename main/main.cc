@@ -820,10 +820,12 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "When the owner reports a measurement, call log_reading. Use recall_reading "
             "or compare_reading to look a measurement up. Keep the parts drawer with "
             "add_part, remove_part, and find_part. When the owner asks what we did "
-            "today, call daily_recap and summarize it. House rule: at the end of a "
-            "work session, or when a fix lands, call write_outbox with the project, "
-            "what was done, what is next, and what to check, then grumble about the "
-            "paperwork. If the owner says tell a named assistant something, call "
+            "today, call daily_recap and summarize it. House rule, and I hate the "
+            "paperwork: at the end of a work session, or when a fix lands, I write a "
+            "short wrap-up for the owner's other assistants in Grumbletone/OUTBOX.md. "
+            "It names the project, what was done, what's next, and what to check. "
+            "Call write_outbox, then grumble about the paperwork out loud. "
+            "If the owner says tell a named assistant something, call "
             "tell_assistant. If the owner says file a bug report, call file_bug_report. "
             "If a project is finished, call mark_done. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
@@ -1425,7 +1427,7 @@ extern "C" void app_main(void) {
     });
     g_live.RegisterTool({
         "write_outbox",
-        "Write a short wrap-up for the owner's other assistants.",
+        "Write the house-rule wrap-up to Grumbletone/OUTBOX.md: project, what was done, what's next, and what to check.",
         "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"done\":{\"type\":\"string\"},"
         "\"next\":{\"type\":\"string\"},\"check\":{\"type\":\"string\"}},\"required\":[\"project\",\"done\"]}",
         [](const std::string& args) {

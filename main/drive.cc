@@ -348,11 +348,13 @@ std::string EnsureNamed(const std::string& name, const std::string& parent, cons
 }
 
 const char* kInboxHeader =
-    "# Grumbletone inbox\n"
     "House rule: at the end of a work session, or when a fix lands, Grumbletone writes a short "
-    "wrap-up to Grumbletone/OUTBOX.md for the owner's other assistants.\n"
-    "Append a dated entry at the end of this file, below ## New. Include a Project: line so the "
-    "radio can file it in the matching notebook.\n"
+    "wrap-up to Grumbletone/OUTBOX.md for the owner's other assistants. The wrap-up names the "
+    "project, what was done, what's next, and what to check.\n"
+    "\n"
+    "# Grumbletone inbox\n"
+    "This is the shared inbox. Append a dated entry at the end of this file, below ## New. "
+    "Include a Project: line so the radio files it in the matching notebook.\n"
     "The radio moves filed notes under ## Read.\n"
     "\n"
     "## 2026-01-01 00:00\n"
@@ -367,22 +369,6 @@ const char* kInboxHeader =
 const char* kOutboxHeader =
     "# Grumbletone outbox\n"
     "Grumbletone appends wrap-ups here, tagged with a Project: line.\n";
-
-std::string TopicInboxHeader(const std::string& topic) {
-    return "# " + topic +
-           " inbox\n"
-           "Append a dated entry at the end of this file, below ## New. "
-           "Project: is optional; this folder is the project.\n"
-           "The radio moves filed notes under ## Read.\n"
-           "\n"
-           "## 2026-01-01 00:00\n"
-           "From: assistant name\n"
-           "The note goes here.\n"
-           "\n"
-           "## Read\n"
-           "\n"
-           "## New\n";
-}
 
 std::string TopicOutboxHeader(const std::string& topic) {
     return "# " + topic +
@@ -399,10 +385,7 @@ void EnsureMailbox(const std::string& root) {
     }
 }
 
-void EnsureTopicMailbox(const std::string& folder, const std::string& topic) {
-    if (FindFile("INBOX.md", folder, "").empty()) {
-        UploadText("", "INBOX.md", folder, "text/markdown", TopicInboxHeader(topic));
-    }
+void EnsureTopicOutbox(const std::string& folder, const std::string& topic) {
     if (FindFile("OUTBOX.md", folder, "").empty()) {
         UploadText("", "OUTBOX.md", folder, "text/markdown", TopicOutboxHeader(topic));
     }
@@ -590,14 +573,16 @@ void RememberNotice(const std::string& phrase) {
     }
 }
 
-void ImportInboxFile(const std::string& folder, const std::string& fallback_topic) {
+void ImportInboxFile(const std::string& folder, const std::string& fallback_topic,
+                     const char* canonical_header) {
     std::string id = FindFile("INBOX.md", folder, "");
     std::string text = Download(id);
     if (text.empty()) {
         return;
     }
     size_t new_at = FindHeading(text, "## New");
-    std::string header = InboxHeaderOnly(text);
+    std::string header = InboxHeaderOnly(canonical_header ? std::string(canonical_header) : text);
+    bool stale_header = canonical_header && text.rfind(header, 0) != 0;
 
     std::vector<std::string> already;
     std::vector<std::string> unread;
@@ -633,7 +618,7 @@ void ImportInboxFile(const std::string& folder, const std::string& fallback_topi
     }
     rewritten += "\n## New\n";
     if (filed.empty()) {
-        if (new_at == std::string::npos) {
+        if (new_at == std::string::npos || stale_header) {
             UploadText(id, "INBOX.md", folder, "text/markdown", rewritten);
         }
         return;
@@ -649,11 +634,14 @@ void ImportInboxFile(const std::string& folder, const std::string& fallback_topi
 }
 
 void ImportAllInboxes(const std::string& root) {
-    ImportInboxFile(root, "home");
+    ImportInboxFile(root, "home", kInboxHeader);
     for (const auto& topic : NotebookTopics()) {
         std::string folder = FindFile(topic.name, root, kFolderMime);
-        if (!folder.empty()) {
-            ImportInboxFile(folder, topic.name);
+        if (folder.empty()) {
+            continue;
+        }
+        if (!FindFile("INBOX.md", folder, "").empty()) {
+            ImportInboxFile(folder, topic.name, nullptr);
         }
     }
 }
@@ -677,7 +665,7 @@ bool SyncOnce() {
         if (folder.empty()) {
             continue;
         }
-        EnsureTopicMailbox(folder, topic.name);
+        EnsureTopicOutbox(folder, topic.name);
         std::string safe = SafeName(topic.name);
         PutFile(folder, "notes.md", "text/markdown", ReadFile("/store/n_" + safe + ".md"));
         PutFile(folder, "readings.json", "application/json", ReadFile("/store/r_" + safe + ".json"));
