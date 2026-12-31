@@ -33,7 +33,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -703,6 +705,8 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "fact may have changed or needs a current source. For a repair sequence, "
             "call start_steps. Call next_step when the owner says next. Call set_emotion when your mood changes. When the owner says jot that down "
             "or remember that, call save_note. When they name a project, call load_topic. "
+            "When the owner reports a measurement, call log_reading. Use recall_reading "
+            "or compare_reading to look a measurement up. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
     }
     return "You are " + character.name + ", " + character.personality +
@@ -812,6 +816,8 @@ extern "C" void app_main(void) {
         }
     }
 
+    setenv("TZ", "EST5EDT,M3.2.0,M11.1.0", 1);
+    tzset();
     esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
     esp_netif_sntp_init(&sntp);
     NotebooksPurgeExpired();
@@ -1128,6 +1134,66 @@ extern "C" void app_main(void) {
             std::string result = NotebookSave(topic, text);
             g_live.SetSessionContext(NotebookSessionSummary());
             return result;
+        },
+    });
+    g_live.RegisterTool({
+        "log_reading",
+        "Log a timestamped measurement into the topic notebook.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},"
+        "\"value\":{\"type\":\"string\"},\"unit\":{\"type\":\"string\"}},\"required\":[\"label\",\"value\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic, label, value, unit;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                const cJSON* l = cJSON_GetObjectItem(root, "label");
+                const cJSON* v = cJSON_GetObjectItem(root, "value");
+                const cJSON* u = cJSON_GetObjectItem(root, "unit");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                if (cJSON_IsString(l)) label = l->valuestring;
+                if (cJSON_IsString(v)) value = v->valuestring;
+                if (cJSON_IsNumber(v)) value = std::to_string(v->valuedouble);
+                if (cJSON_IsString(u)) unit = u->valuestring;
+                cJSON_Delete(root);
+            }
+            std::string result = NotebookLogReading(topic, label, value, unit);
+            g_live.SetSessionContext(NotebookSessionSummary());
+            return result;
+        },
+    });
+    g_live.RegisterTool({
+        "recall_reading",
+        "Recall recent logged readings for a topic, optionally filtered by label.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"}}}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic, label;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                const cJSON* l = cJSON_GetObjectItem(root, "label");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                if (cJSON_IsString(l)) label = l->valuestring;
+                cJSON_Delete(root);
+            }
+            return NotebookRecallReading(topic, label);
+        },
+    });
+    g_live.RegisterTool({
+        "compare_reading",
+        "Compare the first and latest logged readings with the same label.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"}},"
+        "\"required\":[\"label\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic, label;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                const cJSON* l = cJSON_GetObjectItem(root, "label");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                if (cJSON_IsString(l)) label = l->valuestring;
+                cJSON_Delete(root);
+            }
+            return NotebookCompareReading(topic, label);
         },
     });
     g_live.RegisterTool({

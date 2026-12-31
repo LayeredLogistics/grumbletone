@@ -7,6 +7,7 @@
 
 #include <strings.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
@@ -114,6 +115,63 @@ cJSON* FindTopic(cJSON* root, const std::string& name) {
 
 std::string NotePath(const std::string& topic) {
     return std::string(kRoot) + "/n_" + SafeName(topic) + ".md";
+}
+
+std::string ReadingPath(const std::string& topic) {
+    return std::string(kRoot) + "/r_" + SafeName(topic) + ".json";
+}
+
+std::string StampNow() {
+    time_t now = time(nullptr);
+    if (now < 1700000000) {
+        return "clock unset";
+    }
+    struct tm local {};
+    localtime_r(&now, &local);
+    char buf[24];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &local);
+    return buf;
+}
+
+bool SameDay(const std::string& stamp) {
+    if (stamp.size() < 10) {
+        return false;
+    }
+    std::string today = StampNow();
+    return today.size() >= 10 && stamp.compare(0, 10, today, 0, 10) == 0;
+}
+
+CharacterCard GenerateCharacter(const std::string& topic);
+
+void EnsureTopic(const std::string& topic) {
+    cJSON* root = LoadLedger();
+    cJSON* topics = cJSON_GetObjectItem(root, "topics");
+    cJSON* item = FindTopic(root, topic);
+    if (!item && cJSON_GetArraySize(topics) < static_cast<int>(kMaxTopics)) {
+        item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "name", topic.c_str());
+        cJSON_AddItemToArray(topics, item);
+        GenerateCharacter(topic);
+        SaveLedger(root);
+    }
+    cJSON_Delete(root);
+}
+
+void AppendNoteLine(const std::string& topic, const std::string& text) {
+    std::string path = NotePath(topic);
+    std::string body = ReadFile(path);
+    if (!body.empty() && body.back() != '\n') {
+        body.push_back('\n');
+    }
+    body += "- ";
+    body += StampNow();
+    body += " ";
+    body += text;
+    body += "\n";
+    if (body.size() > kMaxNote) {
+        body = body.substr(body.size() - kMaxNote);
+    }
+    WriteFile(path, body);
 }
 
 std::string CharPath(const std::string& topic) {
@@ -246,18 +304,7 @@ std::string NotebookSave(const std::string& topic, const std::string& text) {
     }
     cJSON_DeleteItemFromObject(item, "forget_at");
 
-    std::string path = NotePath(topic);
-    std::string body = ReadFile(path);
-    if (!body.empty() && body.back() != '\n') {
-        body.push_back('\n');
-    }
-    body += "- ";
-    body += text;
-    body += "\n";
-    if (body.size() > kMaxNote) {
-        body = body.substr(body.size() - kMaxNote);
-    }
-    WriteFile(path, body);
+    AppendNoteLine(topic, text);
 
     std::string summary = text;
     if (summary.size() > 80) {
@@ -269,6 +316,162 @@ std::string NotebookSave(const std::string& topic, const std::string& text) {
     cJSON_Delete(root);
     g_active = topic;
     return "{\"ok\":true}";
+}
+
+std::string NotebookLogReading(const std::string& topic, const std::string& label,
+                               const std::string& value, const std::string& unit) {
+    std::string use = topic.empty() ? (g_active.empty() ? "bench" : g_active) : topic;
+    if (label.empty() || value.empty()) {
+        return "{\"error\":\"label and value required\"}";
+    }
+    EnsureTopic(use);
+    std::string raw = ReadFile(ReadingPath(use));
+    cJSON* arr = raw.empty() ? cJSON_CreateArray() : cJSON_Parse(raw.c_str());
+    if (!arr || !cJSON_IsArray(arr)) {
+        if (arr) cJSON_Delete(arr);
+        arr = cJSON_CreateArray();
+    }
+    cJSON* item = cJSON_CreateObject();
+    std::string stamp = StampNow();
+    cJSON_AddStringToObject(item, "ts", stamp.c_str());
+    cJSON_AddStringToObject(item, "label", label.c_str());
+    cJSON_AddStringToObject(item, "value", value.c_str());
+    cJSON_AddStringToObject(item, "unit", unit.c_str());
+    cJSON_AddItemToArray(arr, item);
+    while (cJSON_GetArraySize(arr) > 40) {
+        cJSON_DeleteItemFromArray(arr, 0);
+    }
+    char* printed = cJSON_PrintUnformatted(arr);
+    if (printed) {
+        WriteFile(ReadingPath(use), printed);
+        cJSON_free(printed);
+    }
+    cJSON_Delete(arr);
+
+    std::string line = label + " " + value;
+    if (!unit.empty()) {
+        line += " ";
+        line += unit;
+    }
+    AppendNoteLine(use, line);
+    g_active = use;
+
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddTrueToObject(out, "ok");
+    cJSON_AddStringToObject(out, "topic", use.c_str());
+    cJSON_AddStringToObject(out, "ts", stamp.c_str());
+    printed = cJSON_PrintUnformatted(out);
+    std::string result = printed ? printed : "{\"ok\":true}";
+    if (printed) cJSON_free(printed);
+    cJSON_Delete(out);
+    return result;
+}
+
+std::string NotebookRecallReading(const std::string& topic, const std::string& label) {
+    std::string use = topic.empty() ? g_active : topic;
+    if (use.empty()) {
+        return "{\"error\":\"no topic\"}";
+    }
+    std::string raw = ReadFile(ReadingPath(use));
+    cJSON* arr = raw.empty() ? nullptr : cJSON_Parse(raw.c_str());
+    cJSON* out = cJSON_CreateObject();
+    cJSON* hits = cJSON_AddArrayToObject(out, "readings");
+    if (arr && cJSON_IsArray(arr)) {
+        for (int i = cJSON_GetArraySize(arr) - 1; i >= 0; --i) {
+            cJSON* item = cJSON_GetArrayItem(arr, i);
+            const cJSON* lab = cJSON_GetObjectItem(item, "label");
+            if (!label.empty() && (!cJSON_IsString(lab) || strcasecmp(lab->valuestring, label.c_str()) != 0)) {
+                continue;
+            }
+            cJSON_AddItemToArray(hits, cJSON_Duplicate(item, 1));
+            if (cJSON_GetArraySize(hits) >= 8) {
+                break;
+            }
+        }
+    }
+    if (arr) cJSON_Delete(arr);
+    char* printed = cJSON_PrintUnformatted(out);
+    std::string result = printed ? printed : "{\"readings\":[]}";
+    if (printed) cJSON_free(printed);
+    cJSON_Delete(out);
+    return result;
+}
+
+std::string NotebookCompareReading(const std::string& topic, const std::string& label) {
+    std::string use = topic.empty() ? g_active : topic;
+    if (use.empty() || label.empty()) {
+        return "{\"error\":\"topic and label required\"}";
+    }
+    std::string raw = ReadFile(ReadingPath(use));
+    cJSON* arr = raw.empty() ? nullptr : cJSON_Parse(raw.c_str());
+    cJSON* first = nullptr;
+    cJSON* last = nullptr;
+    int count = 0;
+    if (arr && cJSON_IsArray(arr)) {
+        cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, arr) {
+            const cJSON* lab = cJSON_GetObjectItem(item, "label");
+            if (cJSON_IsString(lab) && strcasecmp(lab->valuestring, label.c_str()) == 0) {
+                if (!first) first = item;
+                last = item;
+                count++;
+            }
+        }
+    }
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddNumberToObject(out, "count", count);
+    if (first && last) {
+        cJSON_AddItemToObject(out, "first", cJSON_Duplicate(first, 1));
+        cJSON_AddItemToObject(out, "last", cJSON_Duplicate(last, 1));
+        const cJSON* a = cJSON_GetObjectItem(first, "value");
+        const cJSON* b = cJSON_GetObjectItem(last, "value");
+        if (cJSON_IsString(a) && cJSON_IsString(b)) {
+            char* end_a = nullptr;
+            char* end_b = nullptr;
+            double va = strtod(a->valuestring, &end_a);
+            double vb = strtod(b->valuestring, &end_b);
+            if (end_a != a->valuestring && end_b != b->valuestring) {
+                cJSON_AddNumberToObject(out, "delta", vb - va);
+            }
+        }
+    }
+    if (arr) cJSON_Delete(arr);
+    char* printed = cJSON_PrintUnformatted(out);
+    std::string result = printed ? printed : "{\"count\":0}";
+    if (printed) cJSON_free(printed);
+    cJSON_Delete(out);
+    return result;
+}
+
+std::string NotebookTodayText() {
+    std::string out;
+    for (const auto& topic : NotebookTopics()) {
+        std::string notes = ReadFile(NotePath(topic.name));
+        std::string keep;
+        size_t start = 0;
+        while (start < notes.size()) {
+            size_t end = notes.find('\n', start);
+            if (end == std::string::npos) end = notes.size();
+            std::string line = notes.substr(start, end - start);
+            // Lines look like "- YYYY-MM-DD HH:MM text"
+            if (line.size() > 12 && line[0] == '-' && SameDay(line.substr(2))) {
+                keep += topic.name;
+                keep += ": ";
+                keep += line;
+                keep += "\n";
+            }
+            start = end + 1;
+        }
+        out += keep;
+        if (out.size() > 1400) {
+            out.resize(1400);
+            break;
+        }
+    }
+    if (out.empty()) {
+        out = "No timestamped notebook lines for today.";
+    }
+    return out;
 }
 
 std::string NotebookLoad(const std::string& topic) {
