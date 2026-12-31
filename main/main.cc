@@ -1,5 +1,6 @@
 #include "audio_hw.h"
 #include "display.h"
+#include "face.h"
 #include "pins.h"
 #include "settings_store.h"
 #include "wifi_portal.h"
@@ -11,6 +12,7 @@
 #include <esp_log.h>
 #include <esp_spiffs.h>
 #include <esp_heap_caps.h>
+#include <cJSON.h>
 #include <esp_sleep.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -41,6 +43,9 @@ std::atomic<size_t> g_play_w{0};
 
 std::string g_status = "BOOT";
 std::string g_detail;
+FaceMood g_state_mood = FaceMood::kWarming;
+FaceMood g_tool_mood = FaceMood::kIdle;
+std::atomic<int64_t> g_tool_mood_until{0};
 
 void HoldPower() {
     rtc_gpio_init(POWER_CONTROL_PIN);
@@ -132,38 +137,19 @@ bool ButtonDown(gpio_num_t pin) {
 }
 
 void DrawStatus() {
-    DisplayClear(Rgb(12, 8, 6));
-    DisplayText(4, 4, "GRUMBLETONE", Rgb(240, 180, 70), 1);
-    DisplayText(4, 20, g_status.c_str(), Rgb(120, 220, 90), 2);
-    if (!g_detail.empty()) {
-        // Wrap detail across a few short lines.
-        std::string line;
-        int y = 48;
-        for (char c : g_detail) {
-            if (c == '\n' || line.size() >= 20) {
-                DisplayText(4, y, line.c_str(), Rgb(220, 200, 160), 1);
-                y += 10;
-                line.clear();
-                if (y > 110) {
-                    break;
-                }
-                if (c == '\n') {
-                    continue;
-                }
-            }
-            line.push_back(c);
-        }
-        if (!line.empty() && y <= 110) {
-            DisplayText(4, y, line.c_str(), Rgb(220, 200, 160), 1);
-        }
+    FaceMood mood = g_state_mood;
+    if (esp_timer_get_time() < g_tool_mood_until.load()) {
+        mood = g_tool_mood;
     }
+    FaceDraw(mood, g_live.output_level(), static_cast<uint32_t>(esp_timer_get_time() / 1000));
+    FaceDrawBanner(g_status.c_str());
     DisplayFlush();
 }
 
 void UiTask(void*) {
     while (true) {
         DrawStatus();
-        vTaskDelay(pdMS_TO_TICKS(80));
+        vTaskDelay(pdMS_TO_TICKS(40));
     }
 }
 
@@ -314,22 +300,28 @@ extern "C" void app_main(void) {
         switch (state) {
             case gemini_live::State::kConnecting:
                 g_status = "CONNECT";
+                g_state_mood = FaceMood::kWarming;
                 break;
             case gemini_live::State::kListening:
                 g_status = "LISTEN";
+                g_state_mood = FaceMood::kListening;
                 break;
             case gemini_live::State::kThinking:
                 g_status = "THINK";
+                g_state_mood = FaceMood::kThinking;
                 break;
             case gemini_live::State::kSpeaking:
                 g_status = "TALK";
+                g_state_mood = FaceMood::kTalking;
                 break;
             case gemini_live::State::kError:
                 g_status = "ERROR";
+                g_state_mood = FaceMood::kError;
                 g_detail = g_live.last_error();
                 break;
             case gemini_live::State::kIdle:
                 g_status = "IDLE";
+                g_state_mood = FaceMood::kIdle;
                 g_detail = "Right button talks";
                 break;
         }
@@ -360,7 +352,18 @@ extern "C" void app_main(void) {
         "{\"type\":\"object\",\"properties\":{\"emotion\":{\"type\":\"string\","
         "\"description\":\"warming, idle, listening, thinking, talking, surprised, "
         "annoyed, fed_up, happy, error\"}},\"required\":[\"emotion\"]}",
-        [](const std::string&) { return std::string("{\"ok\":true}"); },
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            const cJSON* emotion = root ? cJSON_GetObjectItem(root, "emotion") : nullptr;
+            if (cJSON_IsString(emotion)) {
+                g_tool_mood = FaceMoodFromName(emotion->valuestring);
+                g_tool_mood_until.store(esp_timer_get_time() + 4000000);
+            }
+            if (root) {
+                cJSON_Delete(root);
+            }
+            return std::string("{\"ok\":true}");
+        },
     });
     g_live.RegisterTool({
         "show_card",
@@ -376,6 +379,7 @@ extern "C" void app_main(void) {
     });
 
     g_status = "IDLE";
+    g_state_mood = FaceMood::kIdle;
     g_detail = "Right button talks";
 
     xTaskCreatePinnedToCore(AudioTask, "audio", 8192, nullptr, 6, nullptr, 1);
