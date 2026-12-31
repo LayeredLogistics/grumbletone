@@ -6,6 +6,7 @@
 #include "menu.h"
 #include "notebooks.h"
 #include "offline.h"
+#include "parts.h"
 #include "pins.h"
 #include "settings_store.h"
 #include "sketch.h"
@@ -706,7 +707,8 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "call start_steps. Call next_step when the owner says next. Call set_emotion when your mood changes. When the owner says jot that down "
             "or remember that, call save_note. When they name a project, call load_topic. "
             "When the owner reports a measurement, call log_reading. Use recall_reading "
-            "or compare_reading to look a measurement up. "
+            "or compare_reading to look a measurement up. Keep the parts drawer with "
+            "add_part, remove_part, and find_part. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
     }
     return "You are " + character.name + ", " + character.personality +
@@ -763,6 +765,7 @@ extern "C" void app_main(void) {
 
     MountStorage();
     NotebooksInit();
+    PartsInit();
     OfflineInit();
     TimersInit();
     if (!BatteryInit()) {
@@ -1194,6 +1197,61 @@ extern "C" void app_main(void) {
                 cJSON_Delete(root);
             }
             return NotebookCompareReading(topic, label);
+        },
+    });
+    g_live.RegisterTool({
+        "add_part",
+        "Add a part to the on-hand inventory.",
+        "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"qty\":{\"type\":\"integer\"},"
+        "\"note\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string name, note;
+            int qty = 1;
+            if (root) {
+                const cJSON* n = cJSON_GetObjectItem(root, "name");
+                const cJSON* q = cJSON_GetObjectItem(root, "qty");
+                const cJSON* t = cJSON_GetObjectItem(root, "note");
+                if (cJSON_IsString(n)) name = n->valuestring;
+                if (cJSON_IsNumber(q)) qty = q->valueint;
+                if (cJSON_IsString(t)) note = t->valuestring;
+                cJSON_Delete(root);
+            }
+            return PartsAdd(name, qty, note);
+        },
+    });
+    g_live.RegisterTool({
+        "remove_part",
+        "Remove a quantity of a part from the on-hand inventory.",
+        "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"qty\":{\"type\":\"integer\"}},"
+        "\"required\":[\"name\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string name;
+            int qty = 1;
+            if (root) {
+                const cJSON* n = cJSON_GetObjectItem(root, "name");
+                const cJSON* q = cJSON_GetObjectItem(root, "qty");
+                if (cJSON_IsString(n)) name = n->valuestring;
+                if (cJSON_IsNumber(q)) qty = q->valueint;
+                cJSON_Delete(root);
+            }
+            return PartsRemove(name, qty);
+        },
+    });
+    g_live.RegisterTool({
+        "find_part",
+        "Find parts on hand by name or note. An empty query lists the drawer.",
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string query;
+            if (root) {
+                const cJSON* q = cJSON_GetObjectItem(root, "query");
+                if (cJSON_IsString(q)) query = q->valuestring;
+                cJSON_Delete(root);
+            }
+            return PartsFind(query);
         },
     });
     g_live.RegisterTool({
