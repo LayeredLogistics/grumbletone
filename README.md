@@ -17,7 +17,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Notebook ledger in a 4 MB SPIFFS partition. Google Drive sync is not in this build; notes are Markdown and JSON so they can sync later.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
 
-Bench mode is hands-free listening with Gemini's own voice activity detection. A trained wake-word model is not bundled.
+Bench mode uses the free ESP-SR wake word "Hi ESP" (`wn9_hiesp`). Say "Hi ESP", then speak. After the reply, the radio listens for the wake word again. The right button still starts push-to-talk. Turn `CONFIG_GRUMBLE_WAKE_WORD` off at build time to keep continuous hands-free listening. If the wake model fails to start, bench mode falls back to hands-free listening.
 
 ## Controls
 
@@ -65,7 +65,7 @@ idf.py build
 idf.py merge-bin -o release/grumbletone-aipi-lite-merged.bin
 ```
 
-The app image is about 1.1 MB and fits the 4 MB factory partition. Notebooks use the 4 MB `storage` partition.
+The app image is about 1.1 MB and fits the 4 MB factory partition. Notebooks use the 4 MB `storage` partition. The Hi ESP model sits in the 1 MB `model` partition and is included in the merged image.
 
 ## Flashing
 

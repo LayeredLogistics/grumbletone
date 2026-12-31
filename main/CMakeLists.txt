@@ -9,9 +9,11 @@ idf_component_register(
         "cards.cc"
         "menu.cc"
         "notebooks.cc"
+        "wake_word.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live
+        espressif__esp-sr
         driver
         esp_lcd
         esp_wifi

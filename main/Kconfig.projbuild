@@ -1,0 +1,13 @@
+menu "Grumbletone"
+
+config GRUMBLE_WAKE_WORD
+    bool "Use the Hi ESP wake word in bench mode"
+    default y
+    help
+        When bench mode is on, listen locally for the built-in "Hi ESP"
+        WakeNet model and only then forward microphone audio to Gemini.
+        Turn this off to keep continuous hands-free listening.
+        The model itself is selected in the ESP Speech Recognition menu.
+        This build packs wn9_hiesp.
+
+endmenu

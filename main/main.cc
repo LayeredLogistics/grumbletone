@@ -6,6 +6,7 @@
 #include "notebooks.h"
 #include "pins.h"
 #include "settings_store.h"
+#include "wake_word.h"
 #include "wifi_portal.h"
 
 #include "gemini_live/gemini_live.h"
@@ -59,12 +60,16 @@ std::atomic<bool> g_handoff{false};
 std::atomic<bool> g_bench{false};
 std::atomic<bool> g_subs{true};
 std::atomic<bool> g_hw_error{false};
+std::atomic<bool> g_wake_armed{false};
+std::atomic<bool> g_wake_session{false};
 CharacterCard g_character;
 std::mutex g_ui_mu;
 std::mutex g_play_mu;
 QueueHandle_t g_talk_q = nullptr;
 
-enum TalkCmd : uint8_t { kTalkBegin = 1, kTalkEnd = 2 };
+enum TalkCmd : uint8_t { kTalkBegin = 1, kTalkEnd = 2, kTalkWake = 3 };
+
+bool BenchUsesWake() { return g_bench.load() && WakeWordReady(); }
 
 void HoldPower() {
     // A previous shutdown may have left GPIO10 held. Release that hold before
@@ -84,6 +89,17 @@ void SetStatus(const char* status, const std::string& detail = {}) {
     if (!detail.empty() || status == nullptr) {
         g_detail = detail;
     }
+}
+
+void ArmBenchWake() {
+    if (!BenchUsesWake()) {
+        return;
+    }
+    g_live.SetMicForwarding(false);
+    g_wake_session.store(false);
+    WakeWordReset();
+    g_wake_armed.store(true);
+    SetStatus("IDLE", "Say Hi ESP");
 }
 
 void PowerOff() {
@@ -165,10 +181,19 @@ void AudioTask(void*) {
         AudioHwWrite(spk, kFrame);
 
         // PushMic only queues. TLS send happens on the Gemini send task.
-        bool send_mic = g_talking.load() || g_bench.load();
-        if (send_mic && g_live.session_open()) {
-            int n = Downsample24to16(mic, kFrame, up, kFrame);
+        int n = Downsample24to16(mic, kFrame, up, kFrame);
+        if (g_talking.load() && g_live.session_open()) {
             g_live.PushMic(up, n);
+        } else if (g_bench.load()) {
+            if (BenchUsesWake() && g_wake_armed.load()) {
+                if (WakeWordFeed(up, n) && g_talk_q != nullptr) {
+                    g_wake_armed.store(false);
+                    TalkCmd cmd = kTalkWake;
+                    xQueueSend(g_talk_q, &cmd, 0);
+                }
+            } else if (g_live.session_open() && (!BenchUsesWake() || g_wake_session.load())) {
+                g_live.PushMic(up, n);
+            }
         }
     }
 }
@@ -195,6 +220,17 @@ void TalkTask(void*) {
             g_talking.store(false);
             if (g_live.state() != gemini_live::State::kError) {
                 SetStatus("THINK");
+            }
+        } else if (cmd == kTalkWake) {
+            SetStatus("CONNECT", "Hi ESP");
+            if (!g_live.EnsureSession()) {
+                SetStatus("ERROR", g_live.last_error());
+                g_state_mood = FaceMood::kError;
+                ArmBenchWake();
+            } else {
+                g_wake_session.store(true);
+                g_live.SetMicForwarding(true);
+                SetStatus("LISTEN", "Hi ESP");
             }
         }
     }
@@ -368,7 +404,13 @@ void ApplyMenuChoice() {
             SaveSettings(g_settings);
             g_live.SetInputMode(g_settings.bench_mode ? gemini_live::InputMode::kOpenMic
                                                       : gemini_live::InputMode::kPushToTalk);
-            g_live.SetMicForwarding(g_settings.bench_mode);
+            if (g_settings.bench_mode && WakeWordReady()) {
+                ArmBenchWake();
+            } else {
+                g_wake_armed.store(false);
+                g_wake_session.store(false);
+                g_live.SetMicForwarding(g_settings.bench_mode);
+            }
             break;
         case 4:
             MenuClose();
@@ -592,6 +634,9 @@ extern "C" void app_main(void) {
     MountStorage();
     NotebooksInit();
     bool audio_ok = AudioHwInit();
+    if (!WakeWordInit()) {
+        ESP_LOGW(TAG, "wake word unavailable; bench mode stays hands-free");
+    }
     g_settings = LoadSettings();
     g_bench.store(g_settings.bench_mode);
     g_subs.store(g_settings.subtitles);
@@ -652,6 +697,13 @@ extern "C" void app_main(void) {
         if (g_hw_error.load()) {
             return;
         }
+        static gemini_live::State prev = gemini_live::State::kIdle;
+        bool finished = (prev == gemini_live::State::kSpeaking || prev == gemini_live::State::kThinking) &&
+                        (state == gemini_live::State::kListening || state == gemini_live::State::kIdle);
+        prev = state;
+        if (finished && BenchUsesWake() && !g_talking.load()) {
+            ArmBenchWake();
+        }
         std::lock_guard<std::mutex> lock(g_ui_mu);
         switch (state) {
             case gemini_live::State::kConnecting:
@@ -678,8 +730,13 @@ extern "C" void app_main(void) {
             case gemini_live::State::kIdle:
                 g_status = "IDLE";
                 g_state_mood = FaceMood::kIdle;
-                g_detail = "Right button talks";
+                g_detail = BenchUsesWake() ? "Say Hi ESP" : "Right button talks";
                 break;
+        }
+        if (g_wake_armed.load()) {
+            g_status = "IDLE";
+            g_state_mood = FaceMood::kIdle;
+            g_detail = "Say Hi ESP";
         }
     };
     cb.on_audio = [](const int16_t* samples, size_t count) { PlayPush(samples, count); };
@@ -703,7 +760,12 @@ extern "C" void app_main(void) {
     g_live.SetCallbacks(std::move(cb));
 
     ApplyCharacter(HomeCharacter());
-    g_live.SetMicForwarding(g_settings.bench_mode);
+    if (g_settings.bench_mode && WakeWordReady()) {
+        g_live.SetInputMode(gemini_live::InputMode::kOpenMic);
+        ArmBenchWake();
+    } else {
+        g_live.SetMicForwarding(g_settings.bench_mode);
+    }
 
     // Phase-1 tools. Later phases replace the handlers with real UI actions.
     g_live.RegisterTool({
@@ -845,7 +907,7 @@ extern "C" void app_main(void) {
     });
 
     if (!g_hw_error.load()) {
-        SetStatus("IDLE", "Right button talks");
+        SetStatus("IDLE", BenchUsesWake() && g_bench.load() ? "Say Hi ESP" : "Right button talks");
         std::lock_guard<std::mutex> lock(g_ui_mu);
         g_state_mood = FaceMood::kIdle;
     }
