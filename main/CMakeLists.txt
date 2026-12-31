@@ -21,6 +21,7 @@ idf_component_register(
         "idle.cc"
         "quiet.cc"
         "mood.cc"
+        "ota.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live
@@ -30,6 +31,8 @@ idf_component_register(
         esp_wifi
         esp_http_server
         esp_http_client
+        esp_https_ota
+        app_update
         nvs_flash
         spiffs
         espressif__cjson

@@ -443,6 +443,7 @@ MENU = [
     "WIFI SETUP",
     "LINK DRIVE",
     "SYNC DRIVE",
+    "UPDATE",
     "POCKET LOCK",
 ]
 

@@ -15,9 +15,10 @@ const char* kItems[] = {
     "WIFI SETUP",
     "LINK DRIVE",
     "SYNC DRIVE",
+    "UPDATE",
     "POCKET LOCK",
 };
-constexpr int kItemCount = 11;
+constexpr int kItemCount = 12;
 constexpr int kVisible = 7;
 int g_sel = 0;
 bool g_open = false;

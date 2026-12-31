@@ -9,6 +9,7 @@
 #include "mood.h"
 #include "notebooks.h"
 #include "offline.h"
+#include "ota.h"
 #include "parts.h"
 #include "pins.h"
 #include "quiet.h"
@@ -313,6 +314,14 @@ void DrawStatus() {
         DisplayFlush();
         return;
     }
+    if (OtaBusy()) {
+        DisplayClear(Rgb(8, 6, 4));
+        DisplayText(16, 48, "UPDATING", Rgb(240, 180, 70), 2);
+        std::string status = OtaStatus();
+        DisplayText(8, 80, status.c_str(), Rgb(210, 180, 110), 1);
+        DisplayFlush();
+        return;
+    }
     if (DriveLinkActive()) {
         DisplayClear(Rgb(8, 6, 4));
         DisplayText(8, 8, "GOOGLE.COM/DEVICE", Rgb(240, 180, 70), 1);
@@ -604,6 +613,13 @@ void ApplyMenuChoice() {
         SetStatus("DRIVE", "Sync queued");
         return;
     }
+    if (strcmp(item, "UPDATE") == 0) {
+        MenuClose();
+        OtaSetUrl(g_settings.ota_url);
+        OtaRequest();
+        SetStatus("UPDATE", "Fetching firmware");
+        return;
+    }
     if (strcmp(item, "POCKET LOCK") == 0) {
         g_locked.store(true);
         MenuClose();
@@ -878,6 +894,8 @@ extern "C" void app_main(void) {
     g_settings = LoadSettings();
     DriveInit(g_settings);
     MoodInit();
+    OtaInit();
+    OtaSetUrl(g_settings.ota_url);
     QuietSetWindow(g_settings.quiet_start, g_settings.quiet_end);
     g_bench.store(g_settings.bench_mode);
     g_subs.store(g_settings.subtitles);
@@ -1517,5 +1535,6 @@ extern "C" void app_main(void) {
     xTaskCreate(TalkTask, "talk", 12288, nullptr, 5, nullptr);
     xTaskCreate(ControlTask, "control", 8192, nullptr, 5, nullptr);
 
+    OtaMarkValid();
     ESP_LOGI(TAG, "Grumbletone ready");
 }

@@ -15,6 +15,7 @@ struct DeviceSettings {
     std::string drive_client_secret;
     int quiet_start = 22;
     int quiet_end = 7;
+    std::string ota_url;
 };
 
 DeviceSettings LoadSettings();

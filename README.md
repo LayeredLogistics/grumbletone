@@ -27,6 +27,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Idle antics: when left alone he sometimes dozes, tunes, fiddles the knobs, or mutters. The sounds are local. He does not open a Gemini session on his own.
 - Quiet hours, default 10 PM to 7 AM America/New_York, set on the setup page. Volume drops, tubes dim, and idle antics stay silent.
 - Mood memory: early morning, errors, and a low battery make him crankier. A finished timer or `mark_done` cheers him up. The mood feeds the prompt and the idle face.
+- OTA updates over Wi-Fi from an HTTPS URL on the setup page or the Update menu item. A bad image rolls back on the next boot.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
 
 Bench mode uses the free ESP-SR wake word "Hi ESP" (`wn9_hiesp`). Say "Hi ESP", then speak. After the reply, the radio listens for the wake word again. The right button still starts push-to-talk. Turn `CONFIG_GRUMBLE_WAKE_WORD` off at build time to keep continuous hands-free listening. If the wake model fails to start, bench mode falls back to hands-free listening.
@@ -41,7 +42,7 @@ Bench mode uses the free ESP-SR wake word "Hi ESP" (`wn9_hiesp`). Say "Hi ESP", 
 | Left hold, 3 s | Power off on battery. The left button is also the power button. |
 | Both buttons, about 1 s | Open the menu. If pocket lock is on, this unlocks. |
 
-Menu items: Characters, Ledger, Tools, Timers, Subtitles, Bench mode, Volume, Wi-Fi setup, Link Drive, Sync Drive, Pocket lock. Tools work with no Wi-Fi and no key: resistor bands, Ohm's law, unit conversion, capacitor codes, and a queued note for the next online session. Timers lists the reminders that are still running. Link Drive shows a code for google.com/device. Left hold hides that code screen while linking continues.
+Menu items: Characters, Ledger, Tools, Timers, Subtitles, Bench mode, Volume, Wi-Fi setup, Link Drive, Sync Drive, Update, Pocket lock. Tools work with no Wi-Fi and no key: resistor bands, Ohm's law, unit conversion, capacitor codes, and a queued note for the next online session. Timers lists the reminders that are still running. Link Drive shows a code for google.com/device. Left hold hides that code screen while linking continues.
 
 Right button is GPIO42. Left button is GPIO1. The module BOOT button under the back cover is GPIO0 and is only for the ROM bootloader. Holding the side buttons does not matter for flashing.
 
@@ -77,7 +78,9 @@ idf.py build
 idf.py merge-bin -o release/grumbletone-aipi-lite-merged.bin
 ```
 
-The app image fits the 4 MB factory partition. Notebooks use the 4 MB `storage` partition. The Hi ESP model sits in the 1 MB `model` partition and is included in the merged image.
+The merged image includes the bootloader, partition table, OTA data, the app at `0x20000`, and the wake model at `0xa20000`.
+
+The app fits either 3 MB OTA slot. Notebooks use the 4 MB `storage` partition. The Hi ESP model sits in the 1 MB `model` partition and is included in the merged image. This layout replaces the earlier factory partition, so the first flash of this build must be the full merged image at `0x0`.
 
 Host previews of the face, cards, and sample sketches are in `preview/`. Rebuild them with `/usr/bin/python3 preview/render_faces.py`.
 
@@ -133,6 +136,10 @@ This build was compiled, not run on the board. On first boot, check:
 - GPIO8 reports USB present. Battery percent comes from GPIO2 ADC, using the AIPI Lite divider curve. Treat it as an estimate until checked on the board.
 - If the face shows ERROR, read the hint under the tubes. A bad key or model id should say so, then wait for a right-button tap.
 
+## First-boot checklist
+
+Use this list on the board. The firmware was compiled here and has not been run on hardware.
+
 ## Test first
 
 1. Setup portal, then a short spoken question.
@@ -147,6 +154,8 @@ This build was compiled, not run on the board. On first boot, check:
 10. Ask what we did today and confirm the recap mentions the note or reading.
 11. After a short talk, the topic transcript should contain the spoken text once the turn ends.
 12. If Drive is linked, say "file a bug report" and confirm a `BUG-` file appears in the `Grumbletone` folder after the next sync.
+13. Confirm the dial shows a battery number, and that Tools still work with Wi-Fi down.
+14. After this layout change, flash the merged image at `0x0`. A later update can use the HTTPS URL and the Update menu item.
 
 ## Layout
 
@@ -180,6 +189,12 @@ The left tread motor is stalling.
 ```
 
 The radio imports new entries into the matching topic notebook, moves them under `## Read`, and mentions a new note at the next session. Outbox wrap-ups use the same dated heading plus `Project:`, `Done:`, `Next:`, and `Check:` lines.
+
+## OTA updates
+
+Put an HTTPS URL for `grumbletone.bin` on the setup page. The menu item Update downloads it into the spare OTA slot, checks the image, and reboots. If the new image fails before it marks itself valid, the bootloader returns to the previous slot.
+
+The first install of this dual-OTA layout still needs a USB flash of the merged image. Later updates can use the URL and do not need a PC.
 
 ## Sketch cards
 

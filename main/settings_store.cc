@@ -34,6 +34,7 @@ DeviceSettings LoadSettings() {
     s.model = GetStr(nvs, "model", "gemini-live-1");
     s.drive_client_id = GetStr(nvs, "drv_id", "");
     s.drive_client_secret = GetStr(nvs, "drv_secret", "");
+    s.ota_url = GetStr(nvs, "ota_url", "");
     int32_t quiet_start = 22;
     int32_t quiet_end = 7;
     if (nvs_get_i32(nvs, "quiet_start", &quiet_start) == ESP_OK) {
@@ -84,6 +85,7 @@ bool SaveSettings(const DeviceSettings& s) {
               nvs_set_str(nvs, "model", s.model.c_str()) == ESP_OK &&
               nvs_set_str(nvs, "drv_id", s.drive_client_id.c_str()) == ESP_OK &&
               nvs_set_str(nvs, "drv_secret", s.drive_client_secret.c_str()) == ESP_OK &&
+              nvs_set_str(nvs, "ota_url", s.ota_url.c_str()) == ESP_OK &&
               nvs_set_i32(nvs, "volume", s.volume) == ESP_OK &&
               nvs_set_u8(nvs, "subs", s.subtitles ? 1 : 0) == ESP_OK &&
               nvs_set_u8(nvs, "bench", s.bench_mode ? 1 : 0) == ESP_OK &&

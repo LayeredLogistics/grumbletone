@@ -173,7 +173,10 @@ esp_err_t RootGet(httpd_req_t* req) {
         std::to_string(pending.quiet_start) +
         "\">"
         "<label>Quiet hours end (0-23)</label><input name=qend value=\"" +
-        std::to_string(pending.quiet_end) + "\">"
+        std::to_string(pending.quiet_end) +
+        "\">"
+        "<label>Firmware update URL (https)</label><input name=ota value=\"" +
+        HtmlEscape(pending.ota_url) + "\">"
         "<button type=submit>Save and reboot</button></form>"
         "<p>Leave the key or the Drive secret blank to keep the value already stored. "
         "The Drive client must be a TVs and Limited Input devices client, with only the drive.file scope.</p>"
@@ -204,6 +207,7 @@ esp_err_t SavePost(httpd_req_t* req) {
     std::string drive_secret = FormValue(body, "drvsecret");
     std::string quiet_start = FormValue(body, "qstart");
     std::string quiet_end = FormValue(body, "qend");
+    std::string ota_url = FormValue(body, "ota");
     if (ssid.empty()) {
         httpd_resp_sendstr(req, "Wi-Fi name is required.");
         return ESP_OK;
@@ -229,6 +233,9 @@ esp_err_t SavePost(httpd_req_t* req) {
     }
     if (!quiet_end.empty()) {
         pending.quiet_end = atoi(quiet_end.c_str());
+    }
+    if (!ota_url.empty()) {
+        pending.ota_url = ota_url;
     }
     if (pending.api_key.empty()) {
         httpd_resp_sendstr(req, "A Gemini API key is required.");
