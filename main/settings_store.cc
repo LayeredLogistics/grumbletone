@@ -1,0 +1,78 @@
+#include "settings_store.h"
+
+#include <nvs.h>
+#include <nvs_flash.h>
+
+namespace {
+
+std::string GetStr(nvs_handle_t nvs, const char* key, const std::string& fallback) {
+    size_t len = 0;
+    if (nvs_get_str(nvs, key, nullptr, &len) != ESP_OK || len == 0) {
+        return fallback;
+    }
+    std::string out(len, '\0');
+    if (nvs_get_str(nvs, key, out.data(), &len) != ESP_OK) {
+        return fallback;
+    }
+    if (!out.empty() && out.back() == '\0') {
+        out.pop_back();
+    }
+    return out;
+}
+
+}  // namespace
+
+DeviceSettings LoadSettings() {
+    DeviceSettings s;
+    nvs_handle_t nvs;
+    if (nvs_open("grumble", NVS_READONLY, &nvs) != ESP_OK) {
+        return s;
+    }
+    s.wifi_ssid = GetStr(nvs, "ssid", "");
+    s.wifi_pass = GetStr(nvs, "pass", "");
+    s.api_key = GetStr(nvs, "api_key", "");
+    s.model = GetStr(nvs, "model", "gemini-live-1");
+    int32_t v = 70;
+    if (nvs_get_i32(nvs, "volume", &v) == ESP_OK) {
+        s.volume = v;
+    }
+    uint8_t flag = 1;
+    if (nvs_get_u8(nvs, "subs", &flag) == ESP_OK) {
+        s.subtitles = flag != 0;
+    }
+    flag = 0;
+    if (nvs_get_u8(nvs, "bench", &flag) == ESP_OK) {
+        s.bench_mode = flag != 0;
+    }
+    nvs_close(nvs);
+    if (s.model.empty()) {
+        s.model = "gemini-live-1";
+    }
+    if (s.volume < 10) {
+        s.volume = 10;
+    }
+    if (s.volume > 100) {
+        s.volume = 100;
+    }
+    return s;
+}
+
+void SaveSettings(const DeviceSettings& s) {
+    nvs_handle_t nvs;
+    if (nvs_open("grumble", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    nvs_set_str(nvs, "ssid", s.wifi_ssid.c_str());
+    nvs_set_str(nvs, "pass", s.wifi_pass.c_str());
+    nvs_set_str(nvs, "api_key", s.api_key.c_str());
+    nvs_set_str(nvs, "model", s.model.c_str());
+    nvs_set_i32(nvs, "volume", s.volume);
+    nvs_set_u8(nvs, "subs", s.subtitles ? 1 : 0);
+    nvs_set_u8(nvs, "bench", s.bench_mode ? 1 : 0);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+bool SettingsReady(const DeviceSettings& s) {
+    return !s.wifi_ssid.empty() && !s.api_key.empty();
+}

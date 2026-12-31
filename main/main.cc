@@ -1,0 +1,385 @@
+#include "audio_hw.h"
+#include "display.h"
+#include "pins.h"
+#include "settings_store.h"
+#include "wifi_portal.h"
+
+#include "gemini_live/gemini_live.h"
+
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
+#include <esp_log.h>
+#include <esp_spiffs.h>
+#include <esp_heap_caps.h>
+#include <esp_sleep.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <nvs_flash.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#define TAG "grumbletone"
+
+namespace {
+
+constexpr int kFrame = 240;  // 10 ms at 24 kHz
+constexpr size_t kPlayCap = 24000 * 2;  // 2 seconds
+
+gemini_live::Client g_live;
+DeviceSettings g_settings;
+std::atomic<bool> g_talking{false};
+std::atomic<bool> g_interrupt{false};
+
+int16_t* g_play = nullptr;
+std::atomic<size_t> g_play_r{0};
+std::atomic<size_t> g_play_w{0};
+
+std::string g_status = "BOOT";
+std::string g_detail;
+
+void HoldPower() {
+    rtc_gpio_init(POWER_CONTROL_PIN);
+    rtc_gpio_set_direction(POWER_CONTROL_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
+    rtc_gpio_set_level(POWER_CONTROL_PIN, 1);
+}
+
+void PowerOff() {
+    ESP_LOGI(TAG, "power off");
+    DisplaySetBacklight(0);
+    rtc_gpio_set_level(POWER_CONTROL_PIN, 0);
+    rtc_gpio_hold_en(POWER_CONTROL_PIN);
+    esp_deep_sleep_start();
+}
+
+void PlayPush(const int16_t* samples, size_t count) {
+    size_t w = g_play_w.load();
+    size_t r = g_play_r.load();
+    for (size_t i = 0; i < count; ++i) {
+        size_t next = (w + 1) % kPlayCap;
+        if (next == r) {
+            break;  // drop if the speaker is behind; better than blocking TLS
+        }
+        g_play[w] = samples[i];
+        w = next;
+    }
+    g_play_w.store(w);
+}
+
+void PlayClear() {
+    g_play_r.store(g_play_w.load());
+}
+
+// 24 kHz -> 16 kHz by linear interpolation. 3 input samples become 2.
+void Downsample24to16(const int16_t* in, int in_count, std::vector<int16_t>& out) {
+    out.clear();
+    if (in_count < 2) {
+        return;
+    }
+    int out_count = (in_count * 2) / 3;
+    out.resize(out_count);
+    for (int i = 0; i < out_count; ++i) {
+        float src = i * 1.5f;
+        int i0 = static_cast<int>(src);
+        int i1 = i0 + 1 < in_count ? i0 + 1 : i0;
+        float frac = src - i0;
+        out[i] = static_cast<int16_t>(in[i0] * (1.f - frac) + in[i1] * frac);
+    }
+}
+
+void AudioTask(void*) {
+    std::vector<int16_t> mic(kFrame);
+    std::vector<int16_t> spk(kFrame);
+    std::vector<int16_t> up;
+    while (true) {
+        if (AudioHwRead(mic.data(), kFrame) != kFrame) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        if (g_interrupt.exchange(false)) {
+            PlayClear();
+        }
+        bool speaking = false;
+        size_t r = g_play_r.load();
+        size_t w = g_play_w.load();
+        for (int i = 0; i < kFrame; ++i) {
+            if (r == w) {
+                spk[i] = 0;
+            } else {
+                spk[i] = g_play[r];
+                r = (r + 1) % kPlayCap;
+                speaking = true;
+            }
+        }
+        g_play_r.store(r);
+        AudioHwWrite(spk.data(), kFrame);
+
+        bool send_mic = g_talking.load() || g_settings.bench_mode;
+        if (send_mic && g_live.session_open()) {
+            Downsample24to16(mic.data(), kFrame, up);
+            g_live.PushMic(up.data(), up.size());
+        }
+        (void)speaking;
+    }
+}
+
+bool ButtonDown(gpio_num_t pin) {
+    return gpio_get_level(pin) == 0;
+}
+
+void DrawStatus() {
+    DisplayClear(Rgb(12, 8, 6));
+    DisplayText(4, 4, "GRUMBLETONE", Rgb(240, 180, 70), 1);
+    DisplayText(4, 20, g_status.c_str(), Rgb(120, 220, 90), 2);
+    if (!g_detail.empty()) {
+        // Wrap detail across a few short lines.
+        std::string line;
+        int y = 48;
+        for (char c : g_detail) {
+            if (c == '\n' || line.size() >= 20) {
+                DisplayText(4, y, line.c_str(), Rgb(220, 200, 160), 1);
+                y += 10;
+                line.clear();
+                if (y > 110) {
+                    break;
+                }
+                if (c == '\n') {
+                    continue;
+                }
+            }
+            line.push_back(c);
+        }
+        if (!line.empty() && y <= 110) {
+            DisplayText(4, y, line.c_str(), Rgb(220, 200, 160), 1);
+        }
+    }
+    DisplayFlush();
+}
+
+void UiTask(void*) {
+    while (true) {
+        DrawStatus();
+        vTaskDelay(pdMS_TO_TICKS(80));
+    }
+}
+
+void ControlTask(void*) {
+    bool left_was = false;
+    bool right_was = false;
+    int64_t left_down_us = 0;
+    int64_t right_down_us = 0;
+    bool left_long = false;
+
+    while (true) {
+        bool left = ButtonDown(BUTTON_LEFT_GPIO);
+        bool right = ButtonDown(BUTTON_RIGHT_GPIO);
+        int64_t now = esp_timer_get_time();
+
+        if (left && !left_was) {
+            left_down_us = now;
+            left_long = false;
+        }
+        if (left && !left_long && now - left_down_us > 3000000) {
+            left_long = true;
+            // Left button is the power button. A 3 s hold powers off on battery,
+            // matching the stock gesture. USB power keeps the rail up.
+            if (gpio_get_level(POWER_USB_DETECT_PIN) == 0) {
+                PowerOff();
+            }
+        }
+        left_was = left;
+
+        if (right && !right_was) {
+            right_down_us = now;
+        }
+        if (!right && right_was) {
+            int64_t held = now - right_down_us;
+            if (held > 30000 && held < 800000) {
+                if (!g_talking.load()) {
+                    g_status = "CONNECT";
+                    g_detail = "Opening Gemini";
+                    if (g_live.state() == gemini_live::State::kSpeaking) {
+                        g_interrupt.store(true);
+                    }
+                    g_live.BeginTalk();
+                    g_talking.store(true);
+                    g_status = "LISTEN";
+                    g_detail = "Tap right to send";
+                } else {
+                    g_live.EndTalk();
+                    g_talking.store(false);
+                    g_status = "THINK";
+                    g_detail = "Waiting on Gemini";
+                }
+            }
+        }
+        right_was = right;
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+}
+
+void MountStorage() {
+    esp_vfs_spiffs_conf_t conf = {
+        .base_path = "/store",
+        .partition_label = "storage",
+        .max_files = 8,
+        .format_if_mount_failed = true,
+    };
+    esp_err_t err = esp_vfs_spiffs_register(&conf);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SPIFFS mount failed: %s", esp_err_to_name(err));
+    }
+}
+
+const char* PersonaPrompt() {
+    return
+        "You are Grumbletone, a crotchety but lovable 1930s tube radio sitting "
+        "torn down on a repair bench. You grumble about warming up, then you help. "
+        "Keep spoken answers short and witty. You are a bench assistant for "
+        "electronics, mechanics, and tube-radio repair. Say values out loud, and "
+        "when a number, resistor, or spec is worth seeing, also call show_card. "
+        "Call set_emotion when your mood changes. Do not mention being an AI "
+        "unless asked directly. No games, no roleplay campaigns.";
+}
+
+}  // namespace
+
+extern "C" void app_main(void) {
+    HoldPower();
+
+    esp_err_t nvs = nvs_flash_init();
+    if (nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_ERROR_CHECK(nvs_flash_init());
+    }
+
+    gpio_config_t buttons = {};
+    buttons.mode = GPIO_MODE_INPUT;
+    buttons.pin_bit_mask = (1ULL << BUTTON_LEFT_GPIO) | (1ULL << BUTTON_RIGHT_GPIO);
+    buttons.pull_up_en = GPIO_PULLUP_ENABLE;
+    gpio_config(&buttons);
+
+    gpio_config_t usb = {};
+    usb.mode = GPIO_MODE_INPUT;
+    usb.pin_bit_mask = 1ULL << POWER_USB_DETECT_PIN;
+    gpio_config(&usb);
+
+    DisplayInit();
+    g_status = "WARMING";
+    g_detail = "Tubes coming up";
+    DrawStatus();
+
+    MountStorage();
+    AudioHwInit();
+    g_settings = LoadSettings();
+    AudioHwSetVolume(g_settings.volume);
+
+    g_play = static_cast<int16_t*>(
+        heap_caps_malloc(kPlayCap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+
+    xTaskCreate(UiTask, "ui", 4096, nullptr, 3, nullptr);
+
+    if (!SettingsReady(g_settings)) {
+        g_status = "SETUP";
+        g_detail = "Join the setup Wi-Fi\nshown after AP starts";
+        DrawStatus();
+        // Portal updates the screen once the AP name exists. Start it after a
+        // short paint; WifiStartSetupPortal fills the AP name internally first.
+        WifiStartSetupPortal(g_settings);
+    }
+
+    g_status = "WIFI";
+    g_detail = g_settings.wifi_ssid;
+    DrawStatus();
+    if (!WifiConnect(g_settings, 20000)) {
+        g_status = "SETUP";
+        g_detail = "Wi-Fi failed.\nOpening setup portal";
+        DrawStatus();
+        WifiStartSetupPortal(g_settings);
+    }
+
+    gemini_live::Config cfg;
+    cfg.api_key = g_settings.api_key;
+    cfg.model = g_settings.model;
+    cfg.input_mode = g_settings.bench_mode ? gemini_live::InputMode::kOpenMic
+                                           : gemini_live::InputMode::kPushToTalk;
+    g_live.SetConfig(cfg);
+
+    gemini_live::Callbacks cb;
+    cb.on_state = [](gemini_live::State state) {
+        switch (state) {
+            case gemini_live::State::kConnecting:
+                g_status = "CONNECT";
+                break;
+            case gemini_live::State::kListening:
+                g_status = "LISTEN";
+                break;
+            case gemini_live::State::kThinking:
+                g_status = "THINK";
+                break;
+            case gemini_live::State::kSpeaking:
+                g_status = "TALK";
+                break;
+            case gemini_live::State::kError:
+                g_status = "ERROR";
+                g_detail = g_live.last_error();
+                break;
+            case gemini_live::State::kIdle:
+                g_status = "IDLE";
+                g_detail = "Right button talks";
+                break;
+        }
+    };
+    cb.on_audio = [](const int16_t* samples, size_t count) { PlayPush(samples, count); };
+    cb.on_interrupt_playback = []() { g_interrupt.store(true); };
+    cb.on_error = [](const std::string& message) {
+        g_status = "ERROR";
+        g_detail = message;
+    };
+    cb.on_output_transcript = [](const std::string& text) {
+        if (g_settings.subtitles) {
+            g_detail = text;
+        }
+    };
+    g_live.SetCallbacks(std::move(cb));
+
+    gemini_live::Persona persona;
+    persona.system_prompt = PersonaPrompt();
+    persona.voice_name = "Algenib";
+    g_live.SetPersona(persona);
+    g_live.SetSessionContext("The owner is at the bench. Greet briefly only when first spoken to.");
+
+    // Phase-1 tools. Later phases replace the handlers with real UI actions.
+    g_live.RegisterTool({
+        "set_emotion",
+        "Set Grumbletone's face mood while speaking.",
+        "{\"type\":\"object\",\"properties\":{\"emotion\":{\"type\":\"string\","
+        "\"description\":\"warming, idle, listening, thinking, talking, surprised, "
+        "annoyed, fed_up, happy, error\"}},\"required\":[\"emotion\"]}",
+        [](const std::string&) { return std::string("{\"ok\":true}"); },
+    });
+    g_live.RegisterTool({
+        "show_card",
+        "Show a short info card for a value worth seeing.",
+        "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},"
+        "\"value\":{\"type\":\"string\"},\"detail\":{\"type\":\"string\"},"
+        "\"type\":{\"type\":\"string\"},\"bands\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},"
+        "\"required\":[\"title\",\"value\"]}",
+        [](const std::string& args) {
+            g_detail = args;
+            return std::string("{\"ok\":true}");
+        },
+    });
+
+    g_status = "IDLE";
+    g_detail = "Right button talks";
+
+    xTaskCreatePinnedToCore(AudioTask, "audio", 8192, nullptr, 6, nullptr, 1);
+    xTaskCreate(ControlTask, "control", 6144, nullptr, 5, nullptr);
+
+    ESP_LOGI(TAG, "Grumbletone ready");
+}

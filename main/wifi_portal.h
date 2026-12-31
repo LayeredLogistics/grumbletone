@@ -1,0 +1,15 @@
+#pragma once
+
+#include "settings_store.h"
+
+#include <string>
+
+// Connects with stored credentials. Returns true when the station has an IP.
+bool WifiConnect(const DeviceSettings& settings, int timeout_ms);
+
+// Starts the setup access point and captive page. Blocks until the user saves
+// Wi-Fi and an API key, then reboots.
+void WifiStartSetupPortal(const DeviceSettings& current);
+
+std::string WifiApName();
+bool WifiIsConnected();

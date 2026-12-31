@@ -1,0 +1,14 @@
+#pragma once
+
+#include <cstdint>
+
+void DisplayInit();
+void DisplaySetBacklight(int percent);
+uint16_t* DisplayFramebuffer();
+void DisplayFlush();
+void DisplayClear(uint16_t color);
+void DisplayPixel(int x, int y, uint16_t color);
+void DisplayFillRect(int x, int y, int w, int h, uint16_t color);
+void DisplayText(int x, int y, const char* text, uint16_t color, int scale = 1);
+int DisplayTextWidth(const char* text, int scale = 1);
+uint16_t Rgb(uint8_t r, uint8_t g, uint8_t b);

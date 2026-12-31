@@ -1,0 +1,158 @@
+#include "audio_hw.h"
+
+#include "pins.h"
+
+#include <driver/gpio.h>
+#include <driver/i2c_master.h>
+#include <driver/i2s_std.h>
+#include <esp_codec_dev.h>
+#include <esp_codec_dev_defaults.h>
+#include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#define TAG "audio_hw"
+
+namespace {
+i2c_master_bus_handle_t i2c_bus = nullptr;
+i2s_chan_handle_t tx_handle = nullptr;
+i2s_chan_handle_t rx_handle = nullptr;
+const audio_codec_data_if_t* data_if = nullptr;
+const audio_codec_ctrl_if_t* ctrl_if = nullptr;
+const audio_codec_if_t* codec_if = nullptr;
+const audio_codec_gpio_if_t* gpio_if = nullptr;
+esp_codec_dev_handle_t dev = nullptr;
+int volume = 70;
+}  // namespace
+
+void AudioHwInit() {
+    i2c_master_bus_config_t i2c_bus_cfg = {};
+    i2c_bus_cfg.i2c_port = I2C_NUM_0;
+    i2c_bus_cfg.sda_io_num = AUDIO_CODEC_I2C_SDA_PIN;
+    i2c_bus_cfg.scl_io_num = AUDIO_CODEC_I2C_SCL_PIN;
+    i2c_bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+    i2c_bus_cfg.glitch_ignore_cnt = 7;
+    i2c_bus_cfg.flags.enable_internal_pullup = true;
+    ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus));
+
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_frame_num = 240;
+    chan_cfg.auto_clear = true;
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle, &rx_handle));
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(AUDIO_SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg =
+            {
+                .mclk = AUDIO_I2S_GPIO_MCLK,
+                .bclk = AUDIO_I2S_GPIO_BCLK,
+                .ws = AUDIO_I2S_GPIO_WS,
+                .dout = AUDIO_I2S_GPIO_DOUT,
+                .din = AUDIO_I2S_GPIO_DIN,
+                .invert_flags = {.mclk_inv = false, .bclk_inv = false, .ws_inv = false},
+            },
+    };
+    std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle, &std_cfg));
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &std_cfg));
+    ESP_ERROR_CHECK(i2s_channel_enable(tx_handle));
+    ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
+
+    audio_codec_i2s_cfg_t i2s_cfg = {
+        .port = I2S_NUM_0,
+        .rx_handle = rx_handle,
+        .tx_handle = tx_handle,
+        .clk_src = 0,
+    };
+    data_if = audio_codec_new_i2s_data(&i2s_cfg);
+
+    audio_codec_i2c_cfg_t i2c_cfg = {
+        .port = I2C_NUM_0,
+        .addr = AUDIO_CODEC_ES8311_ADDR,
+        .bus_handle = i2c_bus,
+    };
+    ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
+
+    // Hold the ES8311 digital blocks in reset briefly, matching the xiaozhi
+    // AIPI Lite bring-up sequence.
+    uint8_t reset_value = 0x1F;
+    ctrl_if->write_reg(ctrl_if, 0x00, 1, &reset_value, 1);
+    vTaskDelay(pdMS_TO_TICKS(5));
+
+    gpio_if = audio_codec_new_gpio();
+    es8311_codec_cfg_t es8311_cfg = {};
+    es8311_cfg.ctrl_if = ctrl_if;
+    es8311_cfg.gpio_if = gpio_if;
+    es8311_cfg.codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH;
+    es8311_cfg.pa_pin = AUDIO_CODEC_PA_PIN;
+    es8311_cfg.use_mclk = true;
+    es8311_cfg.hw_gain.pa_voltage = 5.0;
+    es8311_cfg.hw_gain.codec_dac_voltage = 3.3;
+    codec_if = es8311_codec_new(&es8311_cfg);
+    if (codec_if == nullptr) {
+        ESP_LOGE(TAG, "ES8311 init failed");
+        return;
+    }
+
+    esp_codec_dev_cfg_t dev_cfg = {
+        .dev_type = ESP_CODEC_DEV_TYPE_IN_OUT,
+        .codec_if = codec_if,
+        .data_if = data_if,
+    };
+    dev = esp_codec_dev_new(&dev_cfg);
+    esp_codec_dev_sample_info_t fs = {
+        .bits_per_sample = 16,
+        .channel = 1,
+        .channel_mask = 0,
+        .sample_rate = AUDIO_SAMPLE_RATE,
+        .mclk_multiple = 0,
+    };
+    ESP_ERROR_CHECK(esp_codec_dev_open(dev, &fs));
+    ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(dev, 30.0));
+    ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev, volume));
+
+    gpio_config_t pa = {};
+    pa.mode = GPIO_MODE_OUTPUT;
+    pa.pin_bit_mask = 1ULL << AUDIO_CODEC_PA_PIN;
+    gpio_config(&pa);
+    gpio_set_level(AUDIO_CODEC_PA_PIN, 1);
+    ESP_LOGI(TAG, "ES8311 open at %d Hz", AUDIO_SAMPLE_RATE);
+}
+
+void AudioHwSetVolume(int v) {
+    if (v < 0) {
+        v = 0;
+    }
+    if (v > 100) {
+        v = 100;
+    }
+    volume = v;
+    if (dev) {
+        esp_codec_dev_set_out_vol(dev, volume);
+    }
+}
+
+int AudioHwRead(int16_t* dest, int samples) {
+    if (dev == nullptr) {
+        return 0;
+    }
+    // Codec is opened mono, but the I2S slot is stereo. esp_codec_dev handles
+    // the channel extract when channel count is 1.
+    if (esp_codec_dev_read(dev, dest, samples * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
+        return 0;
+    }
+    return samples;
+}
+
+int AudioHwWrite(const int16_t* data, int samples) {
+    if (dev == nullptr) {
+        return 0;
+    }
+    if (esp_codec_dev_write(dev, const_cast<int16_t*>(data), samples * sizeof(int16_t)) !=
+        ESP_CODEC_DEV_OK) {
+        return 0;
+    }
+    return samples;
+}

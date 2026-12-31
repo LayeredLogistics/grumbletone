@@ -1,0 +1,930 @@
+#include "gemini_live/gemini_live.h"
+
+#include <cJSON.h>
+#include <esp_crt_bundle.h>
+#include <esp_heap_caps.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_websocket_client.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+#include <mbedtls/base64.h>
+
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#define TAG "gemini_live"
+
+namespace gemini_live {
+namespace {
+
+constexpr const char* kEndpoint =
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+constexpr EventBits_t kSetupDoneBit = BIT0;
+constexpr EventBits_t kSetupFailBit = BIT1;
+constexpr size_t kRxCap = 96 * 1024;
+constexpr size_t kUplinkBatchSamples = 16000 * 80 / 1000;  // 80 ms
+constexpr int kSetupTimeoutMs = 12000;
+constexpr int64_t kIdleCloseUs = 90LL * 1000 * 1000;
+constexpr int64_t kResumeMaxAgeUs = 90LL * 60 * 1000 * 1000;
+
+std::string Base64Encode(const uint8_t* data, size_t len) {
+    size_t out_len = 0;
+    mbedtls_base64_encode(nullptr, 0, &out_len, data, len);
+    std::string out(out_len, '\0');
+    if (out_len == 0) {
+        return {};
+    }
+    if (mbedtls_base64_encode(reinterpret_cast<unsigned char*>(out.data()), out.size(),
+                              &out_len, data, len) != 0) {
+        return {};
+    }
+    out.resize(out_len);
+    return out;
+}
+
+std::vector<uint8_t> Base64Decode(const char* b64) {
+    if (b64 == nullptr) {
+        return {};
+    }
+    size_t len = strlen(b64);
+    size_t out_len = 0;
+    mbedtls_base64_decode(nullptr, 0, &out_len, reinterpret_cast<const unsigned char*>(b64), len);
+    std::vector<uint8_t> out(out_len);
+    if (out_len == 0) {
+        return {};
+    }
+    if (mbedtls_base64_decode(out.data(), out.size(), &out_len,
+                              reinterpret_cast<const unsigned char*>(b64), len) != 0) {
+        return {};
+    }
+    out.resize(out_len);
+    return out;
+}
+
+std::string JsonEscapeFree(cJSON* root) {
+    char* printed = cJSON_PrintUnformatted(root);
+    std::string out = printed ? printed : "";
+    if (printed) {
+        cJSON_free(printed);
+    }
+    cJSON_Delete(root);
+    return out;
+}
+
+float RmsLevel(const int16_t* samples, size_t count) {
+    if (count == 0) {
+        return 0.f;
+    }
+    double acc = 0;
+    // Subsample so a large chunk stays cheap.
+    size_t step = count > 256 ? count / 256 : 1;
+    size_t n = 0;
+    for (size_t i = 0; i < count; i += step) {
+        double s = samples[i] / 32768.0;
+        acc += s * s;
+        n++;
+    }
+    float rms = n ? static_cast<float>(std::sqrt(acc / n)) : 0.f;
+    // Speech sits well below full scale; lift it so the face can see it.
+    float level = rms * 3.2f;
+    if (level > 1.f) {
+        level = 1.f;
+    }
+    return level;
+}
+
+}  // namespace
+
+const char* StateName(State state) {
+    switch (state) {
+        case State::kIdle:
+            return "idle";
+        case State::kConnecting:
+            return "connecting";
+        case State::kListening:
+            return "listening";
+        case State::kThinking:
+            return "thinking";
+        case State::kSpeaking:
+            return "speaking";
+        case State::kError:
+            return "error";
+    }
+    return "idle";
+}
+
+struct Client::Impl {
+    Client* owner = nullptr;
+    Config config;
+    Callbacks callbacks;
+    Persona persona;
+    std::vector<Tool> tools;
+    std::string session_context;
+    std::mutex mu;
+    std::mutex session_mu;
+
+    esp_websocket_client_handle_t ws = nullptr;
+    EventGroupHandle_t events = nullptr;
+    QueueHandle_t tool_queue = nullptr;
+    TaskHandle_t tool_task = nullptr;
+    TaskHandle_t maint_task = nullptr;
+
+    char* rx = nullptr;
+    size_t rx_len = 0;
+    bool rx_overflow = false;
+
+    std::atomic<bool> setup_done{false};
+    std::atomic<bool> closing{false};
+    std::atomic<bool> talking{false};
+    std::atomic<bool> mic_forward{true};
+    std::atomic<bool> drop_audio{false};
+    std::atomic<bool> reconnect_requested{false};
+    std::atomic<bool> go_away{false};
+
+    std::string resume_handle;
+    size_t resume_persona_hash = 0;
+    int64_t resume_handle_us = 0;
+    size_t setup_persona_hash = 0;
+    bool resuming = false;
+    bool retry_fresh_ = false;
+
+    std::vector<int16_t> uplink;
+    int64_t last_activity_us = 0;
+    std::string pending_context_send;
+
+    void SetState(State state) {
+        State prev = owner->state_.exchange(state);
+        if (prev != state && callbacks.on_state) {
+            callbacks.on_state(state);
+        }
+    }
+
+    void Fail(const std::string& message) {
+        owner->last_error_ = message;
+        ESP_LOGE(TAG, "%s", message.c_str());
+        SetState(State::kError);
+        if (callbacks.on_error) {
+            callbacks.on_error(message);
+        }
+    }
+
+    bool SendRaw(const std::string& text) {
+        if (ws == nullptr || !esp_websocket_client_is_connected(ws)) {
+            return false;
+        }
+        int sent = esp_websocket_client_send_text(ws, text.c_str(), text.size(), pdMS_TO_TICKS(2000));
+        if (sent < 0) {
+            ESP_LOGW(TAG, "websocket send failed");
+            return false;
+        }
+        last_activity_us = esp_timer_get_time();
+        return true;
+    }
+
+    size_t PersonaHash() const {
+        std::string blob = persona.system_prompt + "|" + persona.voice_name + "|" +
+                           config.model + "|" +
+                           (config.input_mode == InputMode::kPushToTalk ? "ptt" : "open");
+        return std::hash<std::string>{}(blob);
+    }
+
+    std::string BuildSetup() {
+        cJSON* root = cJSON_CreateObject();
+        cJSON* setup = cJSON_AddObjectToObject(root, "setup");
+        std::string model = config.model;
+        if (model.rfind("models/", 0) != 0) {
+            model = "models/" + model;
+        }
+        cJSON_AddStringToObject(setup, "model", model.c_str());
+
+        cJSON* gen = cJSON_AddObjectToObject(setup, "generationConfig");
+        cJSON* modalities = cJSON_AddArrayToObject(gen, "responseModalities");
+        cJSON_AddItemToArray(modalities, cJSON_CreateString("AUDIO"));
+        cJSON* speech = cJSON_AddObjectToObject(gen, "speechConfig");
+        cJSON* voice = cJSON_AddObjectToObject(cJSON_AddObjectToObject(speech, "voiceConfig"),
+                                               "prebuiltVoiceConfig");
+        const char* voice_name = persona.voice_name.empty() ? "Algenib" : persona.voice_name.c_str();
+        cJSON_AddStringToObject(voice, "voiceName", voice_name);
+        cJSON_AddStringToObject(speech, "languageCode", "en-US");
+
+        std::string prompt = persona.system_prompt;
+        if (!session_context.empty()) {
+            prompt += "\n\n";
+            prompt += session_context;
+        }
+        cJSON* sys = cJSON_AddObjectToObject(setup, "systemInstruction");
+        cJSON* part = cJSON_CreateObject();
+        cJSON_AddStringToObject(part, "text", prompt.c_str());
+        cJSON_AddItemToArray(cJSON_AddArrayToObject(sys, "parts"), part);
+
+        cJSON_AddObjectToObject(cJSON_AddObjectToObject(setup, "contextWindowCompression"),
+                                "slidingWindow");
+
+        cJSON* resumption = cJSON_AddObjectToObject(setup, "sessionResumption");
+        setup_persona_hash = PersonaHash();
+        int64_t now = esp_timer_get_time();
+        resuming = false;
+        if (!resume_handle.empty() && resume_persona_hash == setup_persona_hash &&
+            now - resume_handle_us < kResumeMaxAgeUs) {
+            cJSON_AddStringToObject(resumption, "handle", resume_handle.c_str());
+            resuming = true;
+        }
+
+        cJSON* realtime = cJSON_AddObjectToObject(setup, "realtimeInputConfig");
+        cJSON* vad = cJSON_AddObjectToObject(realtime, "automaticActivityDetection");
+        if (config.input_mode == InputMode::kPushToTalk) {
+            cJSON_AddBoolToObject(vad, "disabled", true);
+        } else {
+            cJSON_AddStringToObject(vad, "startOfSpeechSensitivity", "START_SENSITIVITY_LOW");
+            cJSON_AddStringToObject(vad, "endOfSpeechSensitivity", "END_SENSITIVITY_LOW");
+            cJSON_AddNumberToObject(vad, "prefixPaddingMs", 200);
+            cJSON_AddNumberToObject(vad, "silenceDurationMs", 700);
+        }
+
+        cJSON* in_tx = cJSON_AddObjectToObject(setup, "inputAudioTranscription");
+        cJSON* in_langs = cJSON_AddArrayToObject(in_tx, "languageCodes");
+        cJSON_AddItemToArray(in_langs, cJSON_CreateString("en-US"));
+        cJSON* out_tx = cJSON_AddObjectToObject(setup, "outputAudioTranscription");
+        cJSON* out_langs = cJSON_AddArrayToObject(out_tx, "languageCodes");
+        cJSON_AddItemToArray(out_langs, cJSON_CreateString("en-US"));
+
+        cJSON* tools_arr = cJSON_AddArrayToObject(setup, "tools");
+        cJSON* fn_tool = cJSON_CreateObject();
+        cJSON* decls = cJSON_AddArrayToObject(fn_tool, "functionDeclarations");
+        auto add_tool = [&](const Tool& tool) {
+            if (tool.name.empty()) {
+                return;
+            }
+            cJSON* d = cJSON_CreateObject();
+            cJSON_AddStringToObject(d, "name", tool.name.c_str());
+            cJSON_AddStringToObject(d, "description", tool.description.c_str());
+            if (!tool.parameters_json.empty()) {
+                cJSON* params = cJSON_Parse(tool.parameters_json.c_str());
+                if (params) {
+                    cJSON_AddItemToObject(d, "parameters", params);
+                }
+            }
+            cJSON_AddItemToArray(decls, d);
+        };
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (const auto& tool : tools) {
+                add_tool(tool);
+            }
+            for (const auto& tool : persona.tools) {
+                add_tool(tool);
+            }
+        }
+        cJSON_AddItemToArray(tools_arr, fn_tool);
+
+        std::string out = JsonEscapeFree(root);
+        ESP_LOGI(TAG, "setup %u bytes, model %s, resume %s", (unsigned)out.size(),
+                 config.model.c_str(), resuming ? "yes" : "no");
+        return out;
+    }
+
+    Tool* FindTool(const std::string& name) {
+        for (auto& tool : tools) {
+            if (tool.name == name) {
+                return &tool;
+            }
+        }
+        for (auto& tool : persona.tools) {
+            if (tool.name == name) {
+                return &tool;
+            }
+        }
+        return nullptr;
+    }
+
+    void SendToolResponse(const std::string& id, const std::string& name, const std::string& result_json) {
+        cJSON* root = cJSON_CreateObject();
+        cJSON* tr = cJSON_AddObjectToObject(root, "toolResponse");
+        cJSON* arr = cJSON_AddArrayToObject(tr, "functionResponses");
+        cJSON* fr = cJSON_CreateObject();
+        if (!id.empty()) {
+            cJSON_AddStringToObject(fr, "id", id.c_str());
+        }
+        cJSON_AddStringToObject(fr, "name", name.c_str());
+        cJSON* parsed = cJSON_Parse(result_json.c_str());
+        cJSON_AddItemToObject(fr, "response", parsed ? parsed : cJSON_CreateObject());
+        cJSON_AddItemToArray(arr, fr);
+        SendRaw(JsonEscapeFree(root));
+    }
+
+    struct ToolJob {
+        char* id;
+        char* name;
+        char* args;
+    };
+
+    void HandleToolCall(const cJSON* tool_call) {
+        const cJSON* calls = cJSON_GetObjectItem(tool_call, "functionCalls");
+        const cJSON* call = nullptr;
+        cJSON_ArrayForEach(call, calls) {
+            const cJSON* id = cJSON_GetObjectItem(call, "id");
+            const cJSON* name = cJSON_GetObjectItem(call, "name");
+            const cJSON* args = cJSON_GetObjectItem(call, "args");
+            if (!cJSON_IsString(name)) {
+                continue;
+            }
+            auto* job = new ToolJob{};
+            job->id = strdup(cJSON_IsString(id) ? id->valuestring : "");
+            job->name = strdup(name->valuestring);
+            char* printed = args ? cJSON_PrintUnformatted(args) : nullptr;
+            job->args = printed ? printed : strdup("{}");
+            if (tool_queue == nullptr || xQueueSend(tool_queue, &job, 0) != pdTRUE) {
+                ESP_LOGW(TAG, "tool queue full, rejecting %s", job->name);
+                SendToolResponse(job->id, job->name, "{\"error\":\"busy\"}");
+                free(job->id);
+                free(job->name);
+                free(job->args);
+                delete job;
+            } else {
+                SetState(State::kThinking);
+            }
+        }
+    }
+
+    void DeliverAudio(const char* b64) {
+        if (drop_audio.load()) {
+            return;
+        }
+        auto pcm = Base64Decode(b64);
+        if (pcm.size() < 2) {
+            return;
+        }
+        size_t count = pcm.size() / 2;
+        const auto* samples = reinterpret_cast<const int16_t*>(pcm.data());
+        float level = RmsLevel(samples, count);
+        float prev = owner->output_level_.load();
+        owner->output_level_.store(prev * 0.55f + level * 0.45f);
+        if (owner->state_.load() != State::kSpeaking) {
+            SetState(State::kSpeaking);
+        }
+        last_activity_us = esp_timer_get_time();
+        if (callbacks.on_audio) {
+            callbacks.on_audio(samples, count);
+        }
+    }
+
+    void HandleServerContent(const cJSON* content) {
+        const cJSON* input = cJSON_GetObjectItem(
+            cJSON_GetObjectItem(content, "inputTranscription"), "text");
+        if (cJSON_IsString(input) && input->valuestring[0] != '\0') {
+            last_activity_us = esp_timer_get_time();
+            if (callbacks.on_input_transcript) {
+                callbacks.on_input_transcript(input->valuestring);
+            }
+            if (owner->state_.load() != State::kSpeaking) {
+                SetState(State::kThinking);
+            }
+        }
+
+        const cJSON* parts =
+            cJSON_GetObjectItem(cJSON_GetObjectItem(content, "modelTurn"), "parts");
+        const cJSON* part = nullptr;
+        cJSON_ArrayForEach(part, parts) {
+            const cJSON* data =
+                cJSON_GetObjectItem(cJSON_GetObjectItem(part, "inlineData"), "data");
+            if (cJSON_IsString(data)) {
+                DeliverAudio(data->valuestring);
+            }
+        }
+
+        const cJSON* output = cJSON_GetObjectItem(
+            cJSON_GetObjectItem(content, "outputTranscription"), "text");
+        if (cJSON_IsString(output) && output->valuestring[0] != '\0') {
+            if (callbacks.on_output_transcript) {
+                callbacks.on_output_transcript(output->valuestring);
+            }
+        }
+
+        if (cJSON_IsTrue(cJSON_GetObjectItem(content, "interrupted"))) {
+            drop_audio.store(false);
+            owner->output_level_.store(0);
+            if (callbacks.on_interrupt_playback) {
+                callbacks.on_interrupt_playback();
+            }
+            SetState(talking.load() ? State::kListening : State::kIdle);
+        } else if (cJSON_IsTrue(cJSON_GetObjectItem(content, "turnComplete"))) {
+            drop_audio.store(false);
+            owner->output_level_.store(0);
+            if (talking.load()) {
+                SetState(State::kListening);
+            } else if (config.input_mode == InputMode::kOpenMic && mic_forward.load()) {
+                SetState(State::kListening);
+            } else {
+                SetState(State::kIdle);
+            }
+        }
+    }
+
+    void HandleMessage(const char* data, size_t len) {
+        cJSON* root = cJSON_ParseWithLength(data, len);
+        if (root == nullptr) {
+            ESP_LOGW(TAG, "bad JSON (%u bytes)", (unsigned)len);
+            return;
+        }
+        if (cJSON_GetObjectItem(root, "setupComplete")) {
+            setup_done.store(true);
+            owner->session_open_.store(true);
+            xEventGroupSetBits(events, kSetupDoneBit);
+            ESP_LOGI(TAG, "setup complete");
+        }
+        if (const cJSON* content = cJSON_GetObjectItem(root, "serverContent")) {
+            HandleServerContent(content);
+        }
+        if (const cJSON* tool_call = cJSON_GetObjectItem(root, "toolCall")) {
+            HandleToolCall(tool_call);
+        }
+        if (const cJSON* update = cJSON_GetObjectItem(root, "sessionResumptionUpdate")) {
+            const cJSON* handle = cJSON_GetObjectItem(update, "newHandle");
+            if (cJSON_IsTrue(cJSON_GetObjectItem(update, "resumable")) && cJSON_IsString(handle)) {
+                resume_handle = handle->valuestring;
+                resume_handle_us = esp_timer_get_time();
+                resume_persona_hash = setup_persona_hash;
+            }
+        }
+        if (cJSON_GetObjectItem(root, "goAway")) {
+            ESP_LOGW(TAG, "server goAway");
+            go_away.store(true);
+        }
+        if (const cJSON* err = cJSON_GetObjectItem(root, "error")) {
+            char* printed = cJSON_PrintUnformatted(err);
+            ESP_LOGE(TAG, "server error: %s", printed ? printed : "?");
+            if (printed) {
+                cJSON_free(printed);
+            }
+        }
+        cJSON_Delete(root);
+    }
+
+    void OnWsEvent(esp_websocket_event_id_t event, esp_websocket_event_data_t* data) {
+        if (event == WEBSOCKET_EVENT_DATA && data) {
+            if (data->op_code == 0x08) {
+                return;
+            }
+            if (data->payload_offset == 0 && data->op_code != 0x00) {
+                rx_len = 0;
+                rx_overflow = false;
+            }
+            if (rx_overflow) {
+                return;
+            }
+            if (rx_len + data->data_len > kRxCap) {
+                ESP_LOGW(TAG, "rx overflow, dropping message");
+                rx_overflow = true;
+                rx_len = 0;
+                return;
+            }
+            if (data->data_len > 0 && data->data_ptr) {
+                memcpy(rx + rx_len, data->data_ptr, data->data_len);
+                rx_len += data->data_len;
+            }
+            bool finished = data->fin && (data->payload_offset + data->data_len >= data->payload_len);
+            if (finished && rx_len > 0) {
+                rx[rx_len] = '\0';
+                HandleMessage(rx, rx_len);
+                rx_len = 0;
+            }
+        } else if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_ERROR) {
+            setup_done.store(false);
+            owner->session_open_.store(false);
+            xEventGroupSetBits(events, kSetupFailBit);
+            if (!closing.load() && owner->state_.load() != State::kError) {
+                ESP_LOGW(TAG, "socket closed");
+            }
+        }
+    }
+
+    static void WsHandler(void* arg, esp_event_base_t, int32_t event_id, void* event_data) {
+        auto* self = static_cast<Impl*>(arg);
+        self->OnWsEvent(static_cast<esp_websocket_event_id_t>(event_id),
+                        static_cast<esp_websocket_event_data_t*>(event_data));
+    }
+
+    void DestroySocket() {
+        std::lock_guard<std::mutex> session_lock(session_mu);
+        DestroySocketLocked();
+    }
+
+    void DestroySocketLocked() {
+        if (ws) {
+            esp_websocket_client_stop(ws);
+            esp_websocket_client_destroy(ws);
+            ws = nullptr;
+        }
+    }
+
+    bool OpenSocket() {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            retry_fresh_ = false;
+            if (OpenSocketOnce()) {
+                return true;
+            }
+            if (!retry_fresh_) {
+                return false;
+            }
+        }
+        Fail("Gemini rejected the session (key, model, or quota)");
+        return false;
+    }
+
+    bool OpenSocketOnce() {
+        std::lock_guard<std::mutex> session_lock(session_mu);
+        if (owner->session_open_.load() && setup_done.load()) {
+            return true;
+        }
+        DestroySocketLocked();
+        closing.store(false);
+        setup_done.store(false);
+        drop_audio.store(false);
+        talking.store(false);
+        uplink.clear();
+        rx_len = 0;
+        xEventGroupClearBits(events, kSetupDoneBit | kSetupFailBit);
+        SetState(State::kConnecting);
+
+        if (config.api_key.empty()) {
+            Fail("Gemini API key is missing");
+            return false;
+        }
+
+        // Documented auth is the key query parameter. The URI is never logged.
+        std::string uri = std::string(kEndpoint) + "?key=" + config.api_key;
+
+        esp_websocket_client_config_t ws_cfg = {};
+        ws_cfg.uri = uri.c_str();
+        ws_cfg.buffer_size = 8192;
+        ws_cfg.task_stack = 8192;
+        ws_cfg.network_timeout_ms = 10000;
+        ws_cfg.reconnect_timeout_ms = 10000;
+        ws_cfg.disable_auto_reconnect = true;
+        ws_cfg.crt_bundle_attach = esp_crt_bundle_attach;
+        ws_cfg.keep_alive_enable = true;
+        ws_cfg.keep_alive_idle = 20;
+        ws_cfg.keep_alive_interval = 10;
+        ws_cfg.keep_alive_count = 3;
+
+        ws = esp_websocket_client_init(&ws_cfg);
+        // Wipe the local copy; the client keeps its own.
+        uri.assign(uri.size(), '\0');
+        if (ws == nullptr) {
+            Fail("websocket init failed");
+            return false;
+        }
+        esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, &Impl::WsHandler, this);
+        ESP_LOGI(TAG, "connecting to Gemini Live");
+        if (esp_websocket_client_start(ws) != ESP_OK) {
+            DestroySocketLocked();
+            Fail("websocket start failed");
+            return false;
+        }
+
+        // Wait until the socket is up, then send setup. The client has no
+        // separate connected wait helper that is stable across IDF versions,
+        // so poll briefly.
+        bool connected = false;
+        for (int i = 0; i < 100; ++i) {
+            if (esp_websocket_client_is_connected(ws)) {
+                connected = true;
+                break;
+            }
+            EventBits_t bits = xEventGroupGetBits(events);
+            if (bits & kSetupFailBit) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (!connected) {
+            DestroySocketLocked();
+            if (resuming) {
+                ESP_LOGW(TAG, "resume connect failed; retrying fresh");
+                resume_handle.clear();
+                // Drop the lock across the retry by returning a sentinel via recursion
+                // after unlocking. Handled below by the caller loop.
+                retry_fresh_ = true;
+                return false;
+            }
+            Fail("could not reach Gemini Live");
+            return false;
+        }
+
+        if (!SendRaw(BuildSetup())) {
+            DestroySocketLocked();
+            Fail("setup send failed");
+            return false;
+        }
+
+        EventBits_t bits = xEventGroupWaitBits(events, kSetupDoneBit | kSetupFailBit, pdTRUE,
+                                               pdFALSE, pdMS_TO_TICKS(kSetupTimeoutMs));
+        if (!(bits & kSetupDoneBit)) {
+            DestroySocketLocked();
+            if (resuming) {
+                ESP_LOGW(TAG, "resume handle rejected; starting a fresh session");
+                resume_handle.clear();
+                retry_fresh_ = true;
+                return false;
+            }
+            if (!retry_fresh_) {
+                Fail("Gemini rejected the session (key, model, or quota)");
+            }
+            return false;
+        }
+
+        last_activity_us = esp_timer_get_time();
+        if (config.input_mode == InputMode::kOpenMic && mic_forward.load()) {
+            SetState(State::kListening);
+        } else {
+            SetState(State::kIdle);
+        }
+
+        if (!pending_context_send.empty()) {
+            // Context is already in the system instruction. A short silent note
+            // keeps a brand-new session from sitting with no client message,
+            // without asking the model to greet again on every resume.
+            if (!resuming) {
+                cJSON* root = cJSON_CreateObject();
+                cJSON* input = cJSON_AddObjectToObject(root, "realtimeInput");
+                std::string note =
+                    "Session context follows. Do not read it aloud. Stay quiet until spoken to.\n" +
+                    pending_context_send;
+                cJSON_AddStringToObject(input, "text", note.c_str());
+                SendRaw(JsonEscapeFree(root));
+            }
+            pending_context_send.clear();
+        }
+        return true;
+    }
+
+    void FlushUplink() {
+        if (uplink.empty()) {
+            return;
+        }
+        std::string b64 = Base64Encode(reinterpret_cast<const uint8_t*>(uplink.data()),
+                                       uplink.size() * sizeof(int16_t));
+        uplink.clear();
+        if (b64.empty()) {
+            return;
+        }
+        std::string msg;
+        msg.reserve(b64.size() + 80);
+        msg += "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"";
+        msg += b64;
+        msg += "\"}}}";
+        SendRaw(msg);
+    }
+
+    static void ToolTask(void* arg) {
+        auto* self = static_cast<Impl*>(arg);
+        ToolJob* job = nullptr;
+        while (true) {
+            if (xQueueReceive(self->tool_queue, &job, portMAX_DELAY) != pdTRUE || job == nullptr) {
+                continue;
+            }
+            std::string result = "{\"error\":\"unknown tool\"}";
+            std::function<std::string(const std::string&)> handler;
+            {
+                std::lock_guard<std::mutex> lock(self->mu);
+                Tool* tool = self->FindTool(job->name);
+                if (tool && tool->handler) {
+                    handler = tool->handler;
+                }
+            }
+            if (handler) {
+                result = handler(job->args ? job->args : "{}");
+                if (result.empty() || (result.front() != '{' && result.front() != '[')) {
+                    result = "{\"result\":\"ok\"}";
+                }
+            }
+            self->SendToolResponse(job->id ? job->id : "", job->name ? job->name : "", result);
+            free(job->id);
+            free(job->name);
+            free(job->args);
+            delete job;
+        }
+    }
+
+    static void MaintTask(void* arg) {
+        auto* self = static_cast<Impl*>(arg);
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            if (self->reconnect_requested.exchange(false)) {
+                if (self->callbacks.on_reconnect_begin) {
+                    self->callbacks.on_reconnect_begin();
+                }
+                self->closing.store(true);
+                self->DestroySocket();
+                self->owner->session_open_.store(false);
+                self->resume_handle.clear();
+                vTaskDelay(pdMS_TO_TICKS(200));
+                self->OpenSocket();
+                if (self->callbacks.on_reconnect_end) {
+                    self->callbacks.on_reconnect_end();
+                }
+                continue;
+            }
+            if (self->go_away.exchange(false) && self->owner->session_open_.load()) {
+                ESP_LOGI(TAG, "reconnecting after goAway");
+                self->closing.store(true);
+                self->DestroySocket();
+                self->owner->session_open_.store(false);
+                self->OpenSocket();
+                continue;
+            }
+            if (!self->owner->session_open_.load()) {
+                continue;
+            }
+            if (self->talking.load() || self->owner->state_.load() == State::kSpeaking ||
+                self->owner->state_.load() == State::kThinking) {
+                continue;
+            }
+            int64_t idle = esp_timer_get_time() - self->last_activity_us;
+            if (idle > kIdleCloseUs) {
+                ESP_LOGI(TAG, "idle close");
+                self->closing.store(true);
+                self->DestroySocket();
+                self->owner->session_open_.store(false);
+                self->SetState(State::kIdle);
+            }
+        }
+    }
+};
+
+Client::Client() {
+    impl_ = new Impl();
+    impl_->owner = this;
+    impl_->events = xEventGroupCreate();
+    impl_->rx = static_cast<char*>(heap_caps_malloc(kRxCap + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (impl_->rx == nullptr) {
+        impl_->rx = static_cast<char*>(malloc(kRxCap + 1));
+    }
+    impl_->tool_queue = xQueueCreate(8, sizeof(Impl::ToolJob*));
+    xTaskCreate(&Impl::ToolTask, "gl_tool", 6144, impl_, 5, &impl_->tool_task);
+    xTaskCreate(&Impl::MaintTask, "gl_maint", 6144, impl_, 4, &impl_->maint_task);
+}
+
+Client::~Client() {
+    CloseSession();
+    // Tasks are process-lifetime for this firmware; the client is a singleton.
+}
+
+void Client::SetConfig(const Config& config) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->config = config;
+}
+
+void Client::SetCallbacks(Callbacks callbacks) {
+    impl_->callbacks = std::move(callbacks);
+}
+
+void Client::RegisterTool(Tool tool) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    for (auto& existing : impl_->tools) {
+        if (existing.name == tool.name) {
+            existing = std::move(tool);
+            return;
+        }
+    }
+    impl_->tools.push_back(std::move(tool));
+}
+
+void Client::ClearTools() {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->tools.clear();
+}
+
+void Client::SetPersona(const Persona& persona) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        changed = impl_->persona.system_prompt != persona.system_prompt ||
+                  impl_->persona.voice_name != persona.voice_name;
+        impl_->persona = persona;
+    }
+    if (changed && session_open_.load()) {
+        impl_->reconnect_requested.store(true);
+    }
+}
+
+void Client::SetSessionContext(const std::string& text) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->session_context = text;
+    impl_->pending_context_send = text;
+}
+
+void Client::SetInputMode(InputMode mode) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        changed = impl_->config.input_mode != mode;
+        impl_->config.input_mode = mode;
+    }
+    if (changed && session_open_.load()) {
+        impl_->resume_handle.clear();
+        impl_->reconnect_requested.store(true);
+    }
+}
+
+bool Client::EnsureSession(const std::string& extra_context) {
+    if (!extra_context.empty()) {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        if (impl_->session_context.find(extra_context) == std::string::npos) {
+            impl_->session_context += "\n";
+            impl_->session_context += extra_context;
+        }
+        impl_->pending_context_send = impl_->session_context;
+    }
+    if (session_open_.load() && impl_->setup_done.load()) {
+        return true;
+    }
+    return impl_->OpenSocket();
+}
+
+void Client::CloseSession() {
+    impl_->closing.store(true);
+    impl_->talking.store(false);
+    impl_->DestroySocket();
+    session_open_.store(false);
+    impl_->setup_done.store(false);
+    impl_->SetState(State::kIdle);
+}
+
+void Client::BeginTalk() {
+    if (state_.load() == State::kSpeaking || state_.load() == State::kThinking) {
+        impl_->drop_audio.store(true);
+        output_level_.store(0);
+        if (impl_->callbacks.on_interrupt_playback) {
+            impl_->callbacks.on_interrupt_playback();
+        }
+    }
+    if (!EnsureSession()) {
+        return;
+    }
+    impl_->talking.store(true);
+    impl_->drop_audio.store(false);
+    if (impl_->config.input_mode == InputMode::kPushToTalk) {
+        impl_->SendRaw("{\"realtimeInput\":{\"activityStart\":{}}}");
+    }
+    impl_->SetState(State::kListening);
+}
+
+void Client::EndTalk() {
+    if (!impl_->talking.load()) {
+        return;
+    }
+    impl_->FlushUplink();
+    impl_->talking.store(false);
+    if (impl_->config.input_mode == InputMode::kPushToTalk) {
+        impl_->SendRaw("{\"realtimeInput\":{\"activityEnd\":{}}}");
+    } else {
+        impl_->SendRaw("{\"realtimeInput\":{\"audioStreamEnd\":true}}");
+    }
+    impl_->SetState(State::kThinking);
+}
+
+void Client::PushMic(const int16_t* samples, size_t count) {
+    if (samples == nullptr || count == 0 || !session_open_.load() || !impl_->setup_done.load()) {
+        return;
+    }
+    bool forward = false;
+    if (impl_->config.input_mode == InputMode::kPushToTalk) {
+        forward = impl_->talking.load();
+    } else {
+        forward = impl_->mic_forward.load();
+    }
+    if (!forward) {
+        return;
+    }
+    impl_->uplink.insert(impl_->uplink.end(), samples, samples + count);
+    if (impl_->uplink.size() >= kUplinkBatchSamples) {
+        impl_->FlushUplink();
+    }
+}
+
+void Client::SetMicForwarding(bool enabled) {
+    impl_->mic_forward.store(enabled);
+}
+
+void Client::InjectText(const std::string& text) {
+    if (text.empty()) {
+        return;
+    }
+    if (!EnsureSession()) {
+        return;
+    }
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(root, "realtimeInput"), "text", text.c_str());
+    impl_->SendRaw(JsonEscapeFree(root));
+    impl_->SetState(State::kThinking);
+}
+
+}  // namespace gemini_live

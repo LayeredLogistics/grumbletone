@@ -1,0 +1,30 @@
+idf_component_register(
+    SRCS
+        "main.cc"
+        "display.cc"
+        "audio_hw.cc"
+        "wifi_portal.cc"
+        "settings_store.cc"
+    INCLUDE_DIRS "."
+    REQUIRES
+        gemini_live
+        driver
+        esp_lcd
+        esp_wifi
+        esp_http_server
+        nvs_flash
+        spiffs
+        espressif__cjson
+        mbedtls
+        esp_event
+        esp_netif
+        esp_timer
+        esp_adc
+        esp_driver_i2s
+        esp_driver_i2c
+        esp_driver_spi
+        esp_driver_gpio
+        esp_driver_ledc
+        esp_hw_support
+        lwip
+)

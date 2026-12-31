@@ -1,0 +1,18 @@
+#pragma once
+
+#include <string>
+
+struct DeviceSettings {
+    std::string wifi_ssid;
+    std::string wifi_pass;
+    std::string api_key;
+    std::string model = "gemini-live-1";
+    int volume = 70;
+    bool subtitles = true;
+    bool bench_mode = false;
+    bool pocket_lock = false;
+};
+
+DeviceSettings LoadSettings();
+void SaveSettings(const DeviceSettings& settings);
+bool SettingsReady(const DeviceSettings& settings);
