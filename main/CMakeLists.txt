@@ -11,6 +11,7 @@ idf_component_register(
         "notebooks.cc"
         "wake_word.cc"
         "sketch.cc"
+        "battery.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live

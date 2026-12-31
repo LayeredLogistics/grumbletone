@@ -4,6 +4,7 @@
 #include "pins.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -230,7 +231,7 @@ void FaceDrawBanner(const char* line) {
     DisplayText(x, 119, line, C(240, 180, 70), 1);
 }
 
-void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms) {
+void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms, int battery_percent) {
     g_mood = mood;
     if (audio_level < 0) audio_level = 0;
     if (audio_level > 1) audio_level = 1;
@@ -318,6 +319,12 @@ void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms) {
             break;
     }
 
+    if (battery_percent >= 0 && battery_percent < 30) {
+        // Below about 30% the heaters sag. Empty is a faint glow, not a black tube.
+        float sag = 0.28f + 0.72f * (static_cast<float>(battery_percent) / 30.f);
+        tube *= sag;
+    }
+
     bool pop_right = mood == FaceMood::kError;
     DrawTube(16, 16, 30, tube, false, t_ms);
     DrawTube(78, 16, 30, tube, pop_right, t_ms);
@@ -334,6 +341,27 @@ void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms) {
         }
     }
     DrawDial(108, 40, 52, needle, jitter, hopped);
+    if (battery_percent >= 0) {
+        if (battery_percent > 100) {
+            battery_percent = 100;
+        }
+        char station[8];
+        snprintf(station, sizeof(station), "%d", battery_percent);
+        int tw = DisplayTextWidth(station, 1);
+        int ny = 40 + 3 + static_cast<int>((1.f - needle) * (52 - 8));
+        int tx = 108 - tw - 2;
+        if (tx < 86) {
+            tx = 86;
+        }
+        int ty = ny - 8;
+        if (ty < 42) {
+            ty = 42;
+        }
+        if (ty > 84) {
+            ty = 84;
+        }
+        DisplayText(tx, ty, station, C(240, 180, 70), 1);
+    }
 
     DrawCone(56, 78, 22, mouth);
     DrawMoustache(56, 58, mood == FaceMood::kTalking ? audio_level : 0.15f * std::sin(t_ms / 500.f));

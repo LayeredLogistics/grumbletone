@@ -265,7 +265,7 @@ def draw_wires(cv, t):
         line(cv, x + sway, 0, x + sway + 3, 4, C(90, 30, 20))
 
 
-def face_draw(cv, mood, audio_level, t_ms):
+def face_draw(cv, mood, audio_level, t_ms, battery=87):
     if audio_level < 0:
         audio_level = 0
     if audio_level > 1:
@@ -335,6 +335,8 @@ def face_draw(cv, mood, audio_level, t_ms):
         eye_glow = 0.15
         needle = 0.05
 
+    if battery >= 0 and battery < 30:
+        tube *= 0.28 + 0.72 * (battery / 30.0)
     draw_tube(cv, 16, 16, 30, tube, False, t_ms)
     draw_tube(cv, 78, 16, 30, tube, mood == "error", t_ms)
     draw_magic_eye(cv, 56, 32, 14, eye_open, eye_glow)
@@ -347,6 +349,17 @@ def face_draw(cv, mood, audio_level, t_ms):
             jitter = math.sin(t_ms / 30.0) * 3.0
             hopped = phase > 250
     draw_dial(cv, 108, 40, 52, needle, jitter, hopped)
+    if battery >= 0:
+        station = str(min(100, battery))
+        tw = cv.text_width(station, 1)
+        ny = 40 + 3 + int((1.0 - needle) * (52 - 8))
+        tx = max(86, 108 - tw - 2)
+        ty = ny - 8
+        if ty < 42:
+            ty = 42
+        if ty > 84:
+            ty = 84
+        cv.text(tx, ty, station, C(240, 180, 70), 1)
     draw_cone(cv, 56, 78, 22, mouth)
     wiggle = audio_level if mood == "talking" else 0.15 * math.sin(t_ms / 500.0)
     draw_moustache(cv, 56, 58, wiggle)

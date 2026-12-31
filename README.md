@@ -12,7 +12,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Default model `gemini-live-1`, editable on the setup page.
 - Session resumption, context-window compression, and reconnect after `goAway`.
 - Barge-in: tap the right button while it is talking to interrupt and listen.
-- Procedural radio face with moods, plus `set_emotion`.
+- Procedural radio face with moods, plus `set_emotion`. The dial shows battery percent from the GPIO2 sense pin. Tubes dim below about 30%, and the radio grumbles once when low and again when critical.
 - Info cards, including resistor color bands, sketch diagrams, and an optional subtitle ticker.
 - Notebook ledger in a 4 MB SPIFFS partition. Google Drive sync is not in this build; notes are Markdown and JSON so they can sync later.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
@@ -118,7 +118,7 @@ This build was compiled, not run on the board. On first boot, check:
 - Right button talks, left button flips cards.
 - Speaker and mic both work. The codec runs at 24 kHz; mic audio is resampled to 16 kHz for Gemini.
 - On battery, the unit stays on. GPIO10 is the power-hold latch and is driven high before `app_main`.
-- GPIO8 reports USB present. It is not a fuel gauge.
+- GPIO8 reports USB present. Battery percent comes from GPIO2 ADC, using the AIPI Lite divider curve. Treat it as an estimate until checked on the board.
 - If the face shows ERROR, read the hint under the tubes. A bad key or model id should say so, then wait for a right-button tap.
 
 ## Test first

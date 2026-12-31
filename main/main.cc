@@ -1,4 +1,5 @@
 #include "audio_hw.h"
+#include "battery.h"
 #include "cards.h"
 #include "display.h"
 #include "face.h"
@@ -336,7 +337,7 @@ void DrawStatus() {
     } else if (esp_timer_get_time() < tool_until) {
         mood = tool_mood;
     }
-    FaceDraw(mood, g_live.output_level(), t);
+    FaceDraw(mood, g_live.output_level(), t, BatteryReady() ? BatteryPercent() : -1);
     if (status == "ERROR" || g_hw_error.load()) {
         DrawHint(detail.empty() ? "Tap right to retry" : detail);
         FaceDrawBanner("ERROR");
@@ -351,8 +352,45 @@ void DrawStatus() {
     DisplayFlush();
 }
 
+void PlayGrumble(bool critical) {
+    if (g_play == nullptr) {
+        return;
+    }
+    // Short local rumble. No Gemini session.
+    int16_t chunk[240];
+    int bursts = critical ? 18 : 12;
+    for (int b = 0; b < bursts; ++b) {
+        for (int i = 0; i < 240; ++i) {
+            float t = static_cast<float>(b * 240 + i) / 24000.f;
+            float env = 0.35f + 0.65f * std::sin(t * 18.f);
+            float tone = std::sin(t * (critical ? 90.f : 120.f) * 6.2832f);
+            float grit = ((i * 37 + b * 13) % 17) / 17.f - 0.5f;
+            chunk[i] = static_cast<int16_t>((tone * 0.55f + grit * 0.45f) * env * 7000.f);
+        }
+        PlayPush(chunk, 240);
+    }
+}
+
 void UiTask(void*) {
     while (true) {
+        BatteryPoll();
+        if (BatteryTakeCriticalAlert()) {
+            PlayGrumble(true);
+            std::string status;
+            {
+                std::lock_guard<std::mutex> lock(g_ui_mu);
+                status = g_status;
+            }
+            SetStatus(status.c_str(), "Battery critical");
+        } else if (BatteryTakeLowAlert()) {
+            PlayGrumble(false);
+            std::string status;
+            {
+                std::lock_guard<std::mutex> lock(g_ui_mu);
+                status = g_status;
+            }
+            SetStatus(status.c_str(), "Battery low");
+        }
         DrawStatus();
         vTaskDelay(pdMS_TO_TICKS(40));
     }
@@ -645,6 +683,9 @@ extern "C" void app_main(void) {
 
     MountStorage();
     NotebooksInit();
+    if (!BatteryInit()) {
+        ESP_LOGW(TAG, "battery sense unavailable");
+    }
     bool audio_ok = AudioHwInit();
     if (!WakeWordInit()) {
         ESP_LOGW(TAG, "wake word unavailable; bench mode stays hands-free");
