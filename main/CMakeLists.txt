@@ -16,6 +16,7 @@ idf_component_register(
         "timers.cc"
         "steps.cc"
         "parts.cc"
+        "transcripts.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live

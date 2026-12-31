@@ -12,6 +12,7 @@
 #include "sketch.h"
 #include "steps.h"
 #include "timers.h"
+#include "transcripts.h"
 #include "wake_word.h"
 #include "wifi_portal.h"
 
@@ -767,6 +768,7 @@ extern "C" void app_main(void) {
     MountStorage();
     NotebooksInit();
     PartsInit();
+    TranscriptsInit();
     OfflineInit();
     TimersInit();
     if (!BatteryInit()) {
@@ -842,6 +844,9 @@ extern "C" void app_main(void) {
         bool finished = (prev == gemini_live::State::kSpeaking || prev == gemini_live::State::kThinking) &&
                         (state == gemini_live::State::kListening || state == gemini_live::State::kIdle);
         prev = state;
+        if (finished) {
+            TranscriptFlush();
+        }
         if (finished && BenchUsesWake() && !g_talking.load()) {
             ArmBenchWake();
         }
@@ -891,7 +896,9 @@ extern "C" void app_main(void) {
         g_state_mood = FaceMood::kError;
         g_detail = message;
     };
+    cb.on_input_transcript = [](const std::string& text) { TranscriptAdd("Owner", text); };
     cb.on_output_transcript = [](const std::string& text) {
+        TranscriptAdd("Radio", text);
         if (g_subs.load()) {
             TickerSet(text);
         }

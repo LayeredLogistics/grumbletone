@@ -20,6 +20,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Reading log with `log_reading`. Measurements are timestamped into the topic notebook. `recall_reading` and `compare_reading` look them up.
 - Parts on hand with `add_part`, `remove_part`, and `find_part`.
 - Daily recap: ask what we did today. The radio reads the ledger, notebooks, and readings.
+- Session transcripts: each talk saves the input and output text as Markdown under the active topic, with a size cap.
 - Notebook ledger in a 4 MB SPIFFS partition. Google Drive sync is not in this build; notes are Markdown and JSON so they can sync later.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
 
@@ -139,6 +140,7 @@ This build was compiled, not run on the board. On first boot, check:
 8. Log a measurement, then ask what the last reading was.
 9. Add a part, then ask whether it is on hand.
 10. Ask what we did today and confirm the recap mentions the note or reading.
+11. After a short talk, the topic transcript should contain the spoken text once the turn ends.
 
 ## Layout
 
