@@ -10,6 +10,7 @@
 #include "offline.h"
 #include "parts.h"
 #include "pins.h"
+#include "quiet.h"
 #include "settings_store.h"
 #include "sketch.h"
 #include "steps.h"
@@ -477,7 +478,14 @@ void UiTask(void*) {
                    !OfflineActive() && !TimersAlarmActive();
         }
         int sound = 0;
-        const char* antic = IdlePoll(idle, false, &sound);
+        bool quiet = QuietActive();
+        FaceSetDim(quiet ? 0.35f : 1.f);
+        static bool quiet_was = false;
+        if (quiet != quiet_was) {
+            quiet_was = quiet;
+            AudioHwSetVolume(QuietVolume(g_settings.volume));
+        }
+        const char* antic = IdlePoll(idle, quiet, &sound);
         if (sound) {
             PlayIdleSound(sound);
         }
@@ -705,7 +713,7 @@ void ControlTask(void*) {
                     if (g_settings.volume < 10) {
                         g_settings.volume = 10;
                     }
-                    AudioHwSetVolume(g_settings.volume);
+                    AudioHwSetVolume(QuietVolume(g_settings.volume));
                     SaveSettings(g_settings);
                 } else if (OfflineActive()) {
                     OfflineLeftTap();
@@ -731,7 +739,7 @@ void ControlTask(void*) {
                     if (g_settings.volume > 100) {
                         g_settings.volume = 100;
                     }
-                    AudioHwSetVolume(g_settings.volume);
+                    AudioHwSetVolume(QuietVolume(g_settings.volume));
                     SaveSettings(g_settings);
                 } else if (TimersAlarmActive()) {
                     TimersDismissAlarm();
@@ -861,10 +869,11 @@ extern "C" void app_main(void) {
     }
     g_settings = LoadSettings();
     DriveInit(g_settings);
+    QuietSetWindow(g_settings.quiet_start, g_settings.quiet_end);
     g_bench.store(g_settings.bench_mode);
     g_subs.store(g_settings.subtitles);
     if (audio_ok) {
-        AudioHwSetVolume(g_settings.volume);
+        AudioHwSetVolume(QuietVolume(g_settings.volume));
     }
 
     g_play = static_cast<int16_t*>(

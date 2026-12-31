@@ -34,6 +34,14 @@ DeviceSettings LoadSettings() {
     s.model = GetStr(nvs, "model", "gemini-live-1");
     s.drive_client_id = GetStr(nvs, "drv_id", "");
     s.drive_client_secret = GetStr(nvs, "drv_secret", "");
+    int32_t quiet_start = 22;
+    int32_t quiet_end = 7;
+    if (nvs_get_i32(nvs, "quiet_start", &quiet_start) == ESP_OK) {
+        s.quiet_start = quiet_start;
+    }
+    if (nvs_get_i32(nvs, "quiet_end", &quiet_end) == ESP_OK) {
+        s.quiet_end = quiet_end;
+    }
     int32_t v = 70;
     if (nvs_get_i32(nvs, "volume", &v) == ESP_OK) {
         s.volume = v;
@@ -56,6 +64,12 @@ DeviceSettings LoadSettings() {
     if (s.volume > 100) {
         s.volume = 100;
     }
+    if (s.quiet_start < 0 || s.quiet_start > 23) {
+        s.quiet_start = 22;
+    }
+    if (s.quiet_end < 0 || s.quiet_end > 23) {
+        s.quiet_end = 7;
+    }
     return s;
 }
 
@@ -73,6 +87,8 @@ bool SaveSettings(const DeviceSettings& s) {
               nvs_set_i32(nvs, "volume", s.volume) == ESP_OK &&
               nvs_set_u8(nvs, "subs", s.subtitles ? 1 : 0) == ESP_OK &&
               nvs_set_u8(nvs, "bench", s.bench_mode ? 1 : 0) == ESP_OK &&
+              nvs_set_i32(nvs, "quiet_start", s.quiet_start) == ESP_OK &&
+              nvs_set_i32(nvs, "quiet_end", s.quiet_end) == ESP_OK &&
               nvs_commit(nvs) == ESP_OK;
     nvs_close(nvs);
     return ok;

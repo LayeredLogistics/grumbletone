@@ -19,6 +19,7 @@ idf_component_register(
         "transcripts.cc"
         "drive.cc"
         "idle.cc"
+        "quiet.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live

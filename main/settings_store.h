@@ -13,6 +13,8 @@ struct DeviceSettings {
     bool pocket_lock = false;
     std::string drive_client_id;
     std::string drive_client_secret;
+    int quiet_start = 22;
+    int quiet_end = 7;
 };
 
 DeviceSettings LoadSettings();

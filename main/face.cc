@@ -11,6 +11,7 @@ namespace {
 
 constexpr uint16_t kBg = 0;  // filled properly in FaceDraw
 FaceMood g_mood = FaceMood::kWarming;
+float g_dim = 1.f;
 
 uint16_t C(uint8_t r, uint8_t g, uint8_t b) { return Rgb(r, g, b); }
 
@@ -231,6 +232,16 @@ void FaceDrawBanner(const char* line) {
     DisplayText(x, 119, line, C(240, 180, 70), 1);
 }
 
+void FaceSetDim(float dim) {
+    if (dim < 0.2f) {
+        dim = 0.2f;
+    }
+    if (dim > 1.f) {
+        dim = 1.f;
+    }
+    g_dim = dim;
+}
+
 void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms, int battery_percent) {
     g_mood = mood;
     if (audio_level < 0) audio_level = 0;
@@ -319,6 +330,7 @@ void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms, int battery_perce
             break;
     }
 
+    tube *= g_dim;
     if (battery_percent >= 0 && battery_percent < 30) {
         // Below about 30% the heaters sag. Empty is a faint glow, not a black tube.
         float sag = 0.28f + 0.72f * (static_cast<float>(battery_percent) / 30.f);

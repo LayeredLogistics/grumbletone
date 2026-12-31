@@ -15,6 +15,7 @@
 
 #include <unistd.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -168,6 +169,11 @@ esp_err_t RootGet(httpd_req_t* req) {
         HtmlEscape(pending.drive_client_id) +
         "\">"
         "<label>Drive OAuth client secret</label><input name=drvsecret type=password autocomplete=off>"
+        "<label>Quiet hours start (0-23, America/New_York)</label><input name=qstart value=\"" +
+        std::to_string(pending.quiet_start) +
+        "\">"
+        "<label>Quiet hours end (0-23)</label><input name=qend value=\"" +
+        std::to_string(pending.quiet_end) + "\">"
         "<button type=submit>Save and reboot</button></form>"
         "<p>Leave the key or the Drive secret blank to keep the value already stored. "
         "The Drive client must be a TVs and Limited Input devices client, with only the drive.file scope.</p>"
@@ -196,6 +202,8 @@ esp_err_t SavePost(httpd_req_t* req) {
     std::string model = FormValue(body, "model");
     std::string drive_id = FormValue(body, "drvid");
     std::string drive_secret = FormValue(body, "drvsecret");
+    std::string quiet_start = FormValue(body, "qstart");
+    std::string quiet_end = FormValue(body, "qend");
     if (ssid.empty()) {
         httpd_resp_sendstr(req, "Wi-Fi name is required.");
         return ESP_OK;
@@ -215,6 +223,12 @@ esp_err_t SavePost(httpd_req_t* req) {
     }
     if (!drive_secret.empty()) {
         pending.drive_client_secret = drive_secret;
+    }
+    if (!quiet_start.empty()) {
+        pending.quiet_start = atoi(quiet_start.c_str());
+    }
+    if (!quiet_end.empty()) {
+        pending.quiet_end = atoi(quiet_end.c_str());
     }
     if (pending.api_key.empty()) {
         httpd_resp_sendstr(req, "A Gemini API key is required.");
