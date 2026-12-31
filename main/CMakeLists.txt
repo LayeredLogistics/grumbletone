@@ -13,6 +13,7 @@ idf_component_register(
         "sketch.cc"
         "battery.cc"
         "offline.cc"
+        "timers.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live

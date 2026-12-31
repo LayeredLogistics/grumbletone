@@ -436,6 +436,7 @@ MENU = [
     "CHARACTERS",
     "LEDGER",
     "TOOLS",
+    "TIMERS",
     "SUBTITLES",
     "BENCH MODE",
     "VOLUME",

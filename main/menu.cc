@@ -8,13 +8,14 @@ const char* kItems[] = {
     "CHARACTERS",
     "LEDGER",
     "TOOLS",
+    "TIMERS",
     "SUBTITLES",
     "BENCH MODE",
     "VOLUME",
     "WIFI SETUP",
     "POCKET LOCK",
 };
-constexpr int kItemCount = 8;
+constexpr int kItemCount = 9;
 constexpr int kVisible = 7;
 int g_sel = 0;
 bool g_open = false;

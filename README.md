@@ -15,6 +15,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Barge-in: tap the right button while it is talking to interrupt and listen.
 - Procedural radio face with moods, plus `set_emotion`. The dial shows battery percent from the GPIO2 sense pin. Tubes dim below about 30%, and the radio grumbles once when low and again when critical.
 - Info cards, including resistor color bands, sketch diagrams, and an optional subtitle ticker.
+- Bench timers and reminders with `set_timer`. They keep running offline, chime when done, and show in the menu.
 - Notebook ledger in a 4 MB SPIFFS partition. Google Drive sync is not in this build; notes are Markdown and JSON so they can sync later.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
 

@@ -9,6 +9,7 @@
 #include "pins.h"
 #include "settings_store.h"
 #include "sketch.h"
+#include "timers.h"
 #include "wake_word.h"
 #include "wifi_portal.h"
 
@@ -204,7 +205,13 @@ void AudioTask(void*) {
 void TalkTask(void*) {
     TalkCmd cmd = kTalkBegin;
     while (true) {
-        if (xQueueReceive(g_talk_q, &cmd, portMAX_DELAY) != pdTRUE) {
+        if (xQueueReceive(g_talk_q, &cmd, pdMS_TO_TICKS(250)) != pdTRUE) {
+            std::string label;
+            if (TimersTakeAnnounce(label) && WifiIsConnected() && !g_settings.api_key.empty()) {
+                std::string line = "A bench timer finished: " + label +
+                                   ". Tell the owner in one short sentence.";
+                g_live.InjectText(line);
+            }
             continue;
         }
         if (cmd == kTalkBegin) {
@@ -297,6 +304,19 @@ void DrawStatus() {
         DisplayFlush();
         return;
     }
+    if (TimersAlarmActive()) {
+        uint32_t t = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        bool flash = ((t / 200) % 2) == 0;
+        DisplayClear(flash ? Rgb(48, 16, 6) : Rgb(12, 6, 4));
+        FaceDraw(FaceMood::kSurprised, flash ? 0.9f : 0.2f, t,
+                 BatteryReady() ? BatteryPercent() : -1);
+        DisplayFillRect(0, 100, 128, 28, Rgb(20, 8, 4));
+        DisplayText(28, 102, "TIMER", Rgb(240, 180, 70), 1);
+        std::string label = TimersAlarmLabel();
+        DisplayText(8, 114, label.c_str(), Rgb(80, 220, 90), 1);
+        DisplayFlush();
+        return;
+    }
     if (OfflineActive()) {
         OfflineDraw();
         DisplayFlush();
@@ -382,6 +402,10 @@ void PlayGrumble(bool critical) {
 void UiTask(void*) {
     while (true) {
         BatteryPoll();
+        TimersPoll();
+        if (TimersTakeChime()) {
+            PlayGrumble(false);
+        }
         if (BatteryTakeCriticalAlert()) {
             PlayGrumble(true);
             std::string status;
@@ -409,6 +433,20 @@ void ApplyMenuChoice() {
     if (strcmp(item, "TOOLS") == 0) {
         MenuClose();
         OfflineOpen();
+        return;
+    }
+    if (strcmp(item, "TIMERS") == 0) {
+        InfoCard card;
+        card.title = "TIMERS";
+        auto list = TimersList();
+        card.value = list.empty() ? "NONE" : list.front().label;
+        for (const auto& timer : list) {
+            char line[24];
+            snprintf(line, sizeof(line), "%s %ds", timer.label.c_str(), timer.remaining_s);
+            card.lines.push_back(line);
+        }
+        CardsPush(card);
+        MenuClose();
         return;
     }
     if (strcmp(item, "CHARACTERS") == 0) {
@@ -556,6 +594,8 @@ void ControlTask(void*) {
             if (!g_locked.load()) {
                 if (g_volume_mode.load()) {
                     g_volume_mode.store(false);
+                } else if (TimersAlarmActive()) {
+                    TimersDismissAlarm();
                 } else if (OfflineActive()) {
                     OfflineClose();
                 } else if (MenuIsOpen()) {
@@ -606,6 +646,8 @@ void ControlTask(void*) {
                     }
                     AudioHwSetVolume(g_settings.volume);
                     SaveSettings(g_settings);
+                } else if (TimersAlarmActive()) {
+                    TimersDismissAlarm();
                 } else if (OfflineActive()) {
                     OfflineRightTap();
                 } else if (MenuIsOpen()) {
@@ -712,6 +754,7 @@ extern "C" void app_main(void) {
     MountStorage();
     NotebooksInit();
     OfflineInit();
+    TimersInit();
     if (!BatteryInit()) {
         ESP_LOGW(TAG, "battery sense unavailable");
     }
@@ -982,6 +1025,40 @@ extern "C" void app_main(void) {
             }
             CardsPush(card);
             return std::string("{\"ok\":true}");
+        },
+    });
+    g_live.RegisterTool({
+        "set_timer",
+        "Start a local bench timer or reminder. It keeps running offline.",
+        "{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"seconds\":{\"type\":\"integer\"}},"
+        "\"required\":[\"label\",\"seconds\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string label;
+            int seconds = 0;
+            if (root) {
+                const cJSON* l = cJSON_GetObjectItem(root, "label");
+                const cJSON* s = cJSON_GetObjectItem(root, "seconds");
+                if (cJSON_IsString(l)) label = l->valuestring;
+                if (cJSON_IsNumber(s)) seconds = s->valueint;
+                cJSON_Delete(root);
+            }
+            return TimersSet(label, seconds);
+        },
+    });
+    g_live.RegisterTool({
+        "list_timers",
+        "List active bench timers and reminders.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        [](const std::string&) {
+            std::string text = TimersListText();
+            cJSON* root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "timers", text.c_str());
+            char* printed = cJSON_PrintUnformatted(root);
+            std::string result = printed ? printed : "{\"timers\":\"NONE\"}";
+            if (printed) cJSON_free(printed);
+            cJSON_Delete(root);
+            return result;
         },
     });
     g_live.RegisterTool({
