@@ -20,6 +20,7 @@ idf_component_register(
         "drive.cc"
         "idle.cc"
         "quiet.cc"
+        "mood.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live

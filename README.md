@@ -26,6 +26,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Shared Drive mail: assistants append to `Grumbletone/INBOX.md`, and Grumbletone writes wrap-ups to `Grumbletone/OUTBOX.md`.
 - Idle antics: when left alone he sometimes dozes, tunes, fiddles the knobs, or mutters. The sounds are local. He does not open a Gemini session on his own.
 - Quiet hours, default 10 PM to 7 AM America/New_York, set on the setup page. Volume drops, tubes dim, and idle antics stay silent.
+- Mood memory: early morning, errors, and a low battery make him crankier. A finished timer or `mark_done` cheers him up. The mood feeds the prompt and the idle face.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
 
 Bench mode uses the free ESP-SR wake word "Hi ESP" (`wn9_hiesp`). Say "Hi ESP", then speak. After the reply, the radio listens for the wake word again. The right button still starts push-to-talk. Turn `CONFIG_GRUMBLE_WAKE_WORD` off at build time to keep continuous hands-free listening. If the wake model fails to start, bench mode falls back to hands-free listening.

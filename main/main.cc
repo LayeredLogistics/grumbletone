@@ -6,6 +6,7 @@
 #include "face.h"
 #include "idle.h"
 #include "menu.h"
+#include "mood.h"
 #include "notebooks.h"
 #include "offline.h"
 #include "parts.h"
@@ -387,6 +388,8 @@ void DrawStatus() {
         mood = FaceMood::kError;
     } else if (esp_timer_get_time() < tool_until) {
         mood = tool_mood;
+    } else if (mood == FaceMood::kIdle) {
+        mood = MoodFace();
     }
     FaceDraw(mood, g_live.output_level(), t, BatteryReady() ? BatteryPercent() : -1);
     if (status == "ERROR" || g_hw_error.load()) {
@@ -453,6 +456,10 @@ void UiTask(void*) {
         TimersPoll();
         if (TimersTakeChime()) {
             PlayGrumble(false);
+            MoodCheer();
+        }
+        if (BatteryReady()) {
+            MoodNoteBattery(BatteryPercent());
         }
         if (BatteryTakeCriticalAlert()) {
             PlayGrumble(true);
@@ -800,6 +807,7 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "work session, or when a fix lands, call write_outbox with the project, "
             "what was done, what is next, and what to check, then grumble about the "
             "paperwork. If the owner says file a bug report, call file_bug_report. "
+            "If a project is finished, call mark_done. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
     }
     return "You are " + character.name + ", " + character.personality +
@@ -817,7 +825,7 @@ void ApplyCharacter(const CharacterCard& character) {
         g_character = character;
     }
     gemini_live::Persona persona;
-    persona.system_prompt = PersonaPrompt(character);
+    persona.system_prompt = PersonaPrompt(character) + MoodPrompt();
     persona.voice_name = character.voice;
     g_live.SetPersona(persona);
     g_live.SetSessionContext(NotebookSessionSummary());
@@ -869,6 +877,7 @@ extern "C" void app_main(void) {
     }
     g_settings = LoadSettings();
     DriveInit(g_settings);
+    MoodInit();
     QuietSetWindow(g_settings.quiet_start, g_settings.quiet_end);
     g_bench.store(g_settings.bench_mode);
     g_subs.store(g_settings.subtitles);
@@ -986,6 +995,7 @@ extern "C" void app_main(void) {
         g_status = "ERROR";
         g_state_mood = FaceMood::kError;
         g_detail = message;
+        MoodCrank();
     };
     cb.on_input_transcript = [](const std::string& text) { TranscriptAdd("Owner", text); };
     cb.on_output_transcript = [](const std::string& text) {
@@ -1413,6 +1423,29 @@ extern "C" void app_main(void) {
                 cJSON_Delete(root);
             }
             return DriveWriteOutbox(project, done, next, check);
+        },
+    });
+    g_live.RegisterTool({
+        "mark_done",
+        "Mark the current project done. This cheers the radio up.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}}}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                cJSON_Delete(root);
+            }
+            if (topic.empty()) {
+                topic = NotebookActiveTopic();
+            }
+            if (!topic.empty()) {
+                NotebookSave(topic, "Project marked done.");
+            }
+            MoodCheer();
+            ApplyCharacter(CharacterForTopic(NotebookActiveTopic()));
+            return std::string("{\"ok\":true}");
         },
     });
     g_live.RegisterTool({
