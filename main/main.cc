@@ -4,6 +4,7 @@
 #include "display.h"
 #include "drive.h"
 #include "face.h"
+#include "idle.h"
 #include "menu.h"
 #include "notebooks.h"
 #include "offline.h"
@@ -402,6 +403,30 @@ void DrawStatus() {
     DisplayFlush();
 }
 
+void PlayIdleSound(int kind) {
+    if (g_play == nullptr || kind <= 0) {
+        return;
+    }
+    int16_t chunk[240];
+    int bursts = kind == 1 ? 8 : 10;
+    for (int b = 0; b < bursts; ++b) {
+        for (int i = 0; i < 240; ++i) {
+            float t = static_cast<float>(b * 240 + i) / 24000.f;
+            float grit = ((i * 37 + b * 13) % 17) / 17.f - 0.5f;
+            float tone = 0.f;
+            if (kind == 1) {
+                tone = std::sin(t * 70.f * 6.2832f) * (0.4f + 0.6f * std::sin(t * 3.f));
+            } else if (kind == 2) {
+                tone = std::sin(t * (180.f + b * 40.f) * 6.2832f) * 0.35f;
+            } else {
+                tone = std::sin(t * 110.f * 6.2832f);
+            }
+            chunk[i] = static_cast<int16_t>((tone * 0.5f + grit * 0.5f) * 3500.f);
+        }
+        PlayPush(chunk, 240);
+    }
+}
+
 void PlayGrumble(bool critical) {
     if (g_play == nullptr) {
         return;
@@ -445,7 +470,22 @@ void UiTask(void*) {
             }
             SetStatus(status.c_str(), "Battery low");
         }
+        bool idle = false;
+        {
+            std::lock_guard<std::mutex> lock(g_ui_mu);
+            idle = g_status == "IDLE" && !g_talking.load() && !MenuIsOpen() && !CardsVisible() &&
+                   !OfflineActive() && !TimersAlarmActive();
+        }
+        int sound = 0;
+        const char* antic = IdlePoll(idle, false, &sound);
+        if (sound) {
+            PlayIdleSound(sound);
+        }
         DrawStatus();
+        if (antic && antic[0] && idle) {
+            FaceDrawBanner(antic);
+            DisplayFlush();
+        }
         vTaskDelay(pdMS_TO_TICKS(40));
     }
 }
