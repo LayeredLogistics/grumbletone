@@ -1,6 +1,8 @@
 #include "audio_hw.h"
+#include "cards.h"
 #include "display.h"
 #include "face.h"
+#include "menu.h"
 #include "pins.h"
 #include "settings_store.h"
 #include "wifi_portal.h"
@@ -21,6 +23,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -46,6 +49,8 @@ std::string g_detail;
 FaceMood g_state_mood = FaceMood::kWarming;
 FaceMood g_tool_mood = FaceMood::kIdle;
 std::atomic<int64_t> g_tool_mood_until{0};
+std::atomic<bool> g_locked{false};
+std::atomic<bool> g_volume_mode{false};
 
 void HoldPower() {
     rtc_gpio_init(POWER_CONTROL_PIN);
@@ -137,12 +142,47 @@ bool ButtonDown(gpio_num_t pin) {
 }
 
 void DrawStatus() {
+    uint32_t t = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    if (g_locked.load()) {
+        DisplayClear(Rgb(8, 6, 4));
+        DisplayText(28, 52, "LOCKED", Rgb(240, 180, 70), 2);
+        DisplayText(10, 78, "HOLD BOTH", Rgb(180, 150, 90), 1);
+        DisplayFlush();
+        return;
+    }
+    if (MenuIsOpen()) {
+        MenuDraw();
+        DisplayFlush();
+        return;
+    }
+    if (g_volume_mode.load()) {
+        DisplayClear(Rgb(8, 6, 4));
+        DisplayText(28, 20, "VOLUME", Rgb(230, 180, 70), 1);
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d", g_settings.volume);
+        DisplayText(40, 50, buf, Rgb(240, 200, 90), 2);
+        DisplayText(8, 90, "L- R+ HOLD BACK", Rgb(180, 150, 90), 1);
+        DisplayFlush();
+        return;
+    }
+    if (CardsVisible()) {
+        CardsDraw();
+        if (g_settings.subtitles) {
+            TickerDraw(t);
+        }
+        DisplayFlush();
+        return;
+    }
     FaceMood mood = g_state_mood;
     if (esp_timer_get_time() < g_tool_mood_until.load()) {
         mood = g_tool_mood;
     }
-    FaceDraw(mood, g_live.output_level(), static_cast<uint32_t>(esp_timer_get_time() / 1000));
-    FaceDrawBanner(g_status.c_str());
+    FaceDraw(mood, g_live.output_level(), t);
+    if (g_settings.subtitles) {
+        TickerDraw(t);
+    } else {
+        FaceDrawBanner(g_status.c_str());
+    }
     DisplayFlush();
 }
 
@@ -153,28 +193,147 @@ void UiTask(void*) {
     }
 }
 
+void ApplyMenuChoice() {
+    switch (MenuSelected()) {
+        case 0: {  // Characters
+            InfoCard card;
+            card.title = "CHARACTERS";
+            card.value = "HOME";
+            card.detail = "Grumbletone";
+            card.lines = {"Topic faces arrive", "with the ledger"};
+            CardsPush(card);
+            MenuClose();
+            break;
+        }
+        case 1: {
+            InfoCard card;
+            card.title = "LEDGER";
+            card.value = "EMPTY";
+            card.detail = "Say remember that";
+            CardsPush(card);
+            MenuClose();
+            break;
+        }
+        case 2:
+            g_settings.subtitles = !g_settings.subtitles;
+            SaveSettings(g_settings);
+            if (!g_settings.subtitles) {
+                TickerClear();
+            }
+            break;
+        case 3:
+            g_settings.bench_mode = !g_settings.bench_mode;
+            SaveSettings(g_settings);
+            g_live.SetInputMode(g_settings.bench_mode ? gemini_live::InputMode::kOpenMic
+                                                      : gemini_live::InputMode::kPushToTalk);
+            g_live.SetMicForwarding(g_settings.bench_mode);
+            break;
+        case 4:
+            MenuClose();
+            g_volume_mode.store(true);
+            break;
+        case 5:
+            MenuClose();
+            g_status = "SETUP";
+            WifiStartSetupPortal(g_settings);
+            break;
+        case 6:
+            g_locked.store(true);
+            MenuClose();
+            break;
+        default:
+            break;
+    }
+}
+
+void StartTalk() {
+    if (g_locked.load()) {
+        return;
+    }
+    g_status = "CONNECT";
+    if (g_live.state() == gemini_live::State::kSpeaking) {
+        g_interrupt.store(true);
+    }
+    g_live.BeginTalk();
+    g_talking.store(true);
+    g_status = "LISTEN";
+}
+
 void ControlTask(void*) {
     bool left_was = false;
     bool right_was = false;
     int64_t left_down_us = 0;
     int64_t right_down_us = 0;
-    bool left_long = false;
+    int64_t both_down_us = 0;
+    bool left_back = false;
+    bool both_fired = false;
+    bool left_power = false;
 
     while (true) {
         bool left = ButtonDown(BUTTON_LEFT_GPIO);
         bool right = ButtonDown(BUTTON_RIGHT_GPIO);
         int64_t now = esp_timer_get_time();
 
+        if (left && right) {
+            if (both_down_us == 0) {
+                both_down_us = now;
+                both_fired = false;
+            } else if (!both_fired && now - both_down_us > 1000000) {
+                both_fired = true;
+                if (g_locked.load()) {
+                    g_locked.store(false);
+                } else {
+                    g_volume_mode.store(false);
+                    CardsDismiss();
+                    MenuOpen();
+                }
+            }
+        } else {
+            both_down_us = 0;
+            if (!left && !right) {
+                both_fired = false;
+            }
+        }
+
         if (left && !left_was) {
             left_down_us = now;
-            left_long = false;
+            left_back = false;
+            left_power = false;
         }
-        if (left && !left_long && now - left_down_us > 3000000) {
-            left_long = true;
-            // Left button is the power button. A 3 s hold powers off on battery,
-            // matching the stock gesture. USB power keeps the rail up.
+        if (left && !right && !left_back && now - left_down_us > 800000) {
+            left_back = true;
+            if (!g_locked.load()) {
+                if (g_volume_mode.load()) {
+                    g_volume_mode.store(false);
+                } else if (MenuIsOpen()) {
+                    MenuClose();
+                } else if (CardsVisible()) {
+                    CardsDismiss();
+                }
+            }
+        }
+        if (left && !right && !left_power && now - left_down_us > 3000000) {
+            left_power = true;
+            // Left button is also the power button. Hold 3 s to power off on battery.
             if (gpio_get_level(POWER_USB_DETECT_PIN) == 0) {
                 PowerOff();
+            }
+        }
+        if (!left && left_was && !left_back && !both_fired) {
+            int64_t held = now - left_down_us;
+            if (held > 30000 && held < 800000 && !g_locked.load()) {
+                if (g_volume_mode.load()) {
+                    g_settings.volume -= 10;
+                    if (g_settings.volume < 10) {
+                        g_settings.volume = 10;
+                    }
+                    AudioHwSetVolume(g_settings.volume);
+                    SaveSettings(g_settings);
+                } else if (MenuIsOpen()) {
+                    MenuMove();
+                } else {
+                    CardsFlip();
+                }
             }
         }
         left_was = left;
@@ -182,24 +341,24 @@ void ControlTask(void*) {
         if (right && !right_was) {
             right_down_us = now;
         }
-        if (!right && right_was) {
+        if (!right && right_was && !both_fired) {
             int64_t held = now - right_down_us;
-            if (held > 30000 && held < 800000) {
-                if (!g_talking.load()) {
-                    g_status = "CONNECT";
-                    g_detail = "Opening Gemini";
-                    if (g_live.state() == gemini_live::State::kSpeaking) {
-                        g_interrupt.store(true);
+            if (held > 30000 && held < 800000 && !g_locked.load()) {
+                if (g_volume_mode.load()) {
+                    g_settings.volume += 10;
+                    if (g_settings.volume > 100) {
+                        g_settings.volume = 100;
                     }
-                    g_live.BeginTalk();
-                    g_talking.store(true);
-                    g_status = "LISTEN";
-                    g_detail = "Tap right to send";
+                    AudioHwSetVolume(g_settings.volume);
+                    SaveSettings(g_settings);
+                } else if (MenuIsOpen()) {
+                    ApplyMenuChoice();
+                } else if (!g_talking.load()) {
+                    StartTalk();
                 } else {
                     g_live.EndTalk();
                     g_talking.store(false);
                     g_status = "THINK";
-                    g_detail = "Waiting on Gemini";
                 }
             }
         }
@@ -334,7 +493,7 @@ extern "C" void app_main(void) {
     };
     cb.on_output_transcript = [](const std::string& text) {
         if (g_settings.subtitles) {
-            g_detail = text;
+            TickerSet(text);
         }
     };
     g_live.SetCallbacks(std::move(cb));
@@ -373,7 +532,37 @@ extern "C" void app_main(void) {
         "\"type\":{\"type\":\"string\"},\"bands\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},"
         "\"required\":[\"title\",\"value\"]}",
         [](const std::string& args) {
-            g_detail = args;
+            InfoCard card;
+            cJSON* root = cJSON_Parse(args.c_str());
+            if (root) {
+                auto str = [&](const char* key) -> std::string {
+                    const cJSON* item = cJSON_GetObjectItem(root, key);
+                    return cJSON_IsString(item) ? item->valuestring : "";
+                };
+                card.title = str("title");
+                card.value = str("value");
+                card.detail = str("detail");
+                card.type = str("type");
+                const cJSON* bands = cJSON_GetObjectItem(root, "bands");
+                const cJSON* band = nullptr;
+                cJSON_ArrayForEach(band, bands) {
+                    if (cJSON_IsString(band)) {
+                        card.bands.push_back(band->valuestring);
+                    }
+                }
+                const cJSON* lines = cJSON_GetObjectItem(root, "lines");
+                const cJSON* line = nullptr;
+                cJSON_ArrayForEach(line, lines) {
+                    if (cJSON_IsString(line)) {
+                        card.lines.push_back(line->valuestring);
+                    }
+                }
+                cJSON_Delete(root);
+            }
+            if (card.title.empty()) {
+                card.title = "CARD";
+            }
+            CardsPush(card);
             return std::string("{\"ok\":true}");
         },
     });

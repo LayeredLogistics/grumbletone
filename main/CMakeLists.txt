@@ -6,6 +6,8 @@ idf_component_register(
         "wifi_portal.cc"
         "settings_store.cc"
         "face.cc"
+        "cards.cc"
+        "menu.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live
