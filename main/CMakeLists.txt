@@ -17,6 +17,7 @@ idf_component_register(
         "steps.cc"
         "parts.cc"
         "transcripts.cc"
+        "drive.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live
@@ -25,6 +26,7 @@ idf_component_register(
         esp_lcd
         esp_wifi
         esp_http_server
+        esp_http_client
         nvs_flash
         spiffs
         espressif__cjson

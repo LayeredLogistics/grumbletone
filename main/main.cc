@@ -2,6 +2,7 @@
 #include "battery.h"
 #include "cards.h"
 #include "display.h"
+#include "drive.h"
 #include "face.h"
 #include "menu.h"
 #include "notebooks.h"
@@ -309,6 +310,22 @@ void DrawStatus() {
         DisplayFlush();
         return;
     }
+    if (DriveLinkActive()) {
+        DisplayClear(Rgb(8, 6, 4));
+        DisplayText(8, 8, "GOOGLE.COM/DEVICE", Rgb(240, 180, 70), 1);
+        std::string url = DriveVerifyUrl();
+        if (url.size() > 21) {
+            DisplayText(4, 22, url.substr(0, 21).c_str(), Rgb(180, 150, 90), 1);
+            DisplayText(4, 34, url.substr(21, 21).c_str(), Rgb(180, 150, 90), 1);
+        } else {
+            DisplayText(4, 22, url.c_str(), Rgb(180, 150, 90), 1);
+        }
+        std::string code = DriveUserCode();
+        DisplayText(4, 56, code.c_str(), Rgb(80, 220, 90), 1);
+        DisplayText(8, 96, "ENTER ON PHONE", Rgb(210, 180, 110), 1);
+        DisplayFlush();
+        return;
+    }
     if (TimersAlarmActive()) {
         uint32_t t = static_cast<uint32_t>(esp_timer_get_time() / 1000);
         bool flash = ((t / 200) % 2) == 0;
@@ -520,6 +537,18 @@ void ApplyMenuChoice() {
         WifiStartSetupPortal(g_settings);
         return;
     }
+    if (strcmp(item, "LINK DRIVE") == 0) {
+        MenuClose();
+        DriveStartLink();
+        SetStatus("DRIVE", "Open menu later");
+        return;
+    }
+    if (strcmp(item, "SYNC DRIVE") == 0) {
+        MenuClose();
+        DriveRequestSync();
+        SetStatus("DRIVE", "Sync queued");
+        return;
+    }
     if (strcmp(item, "POCKET LOCK") == 0) {
         g_locked.store(true);
         MenuClose();
@@ -534,8 +563,15 @@ void StartTalk() {
         SetStatus("OFFLINE", "Menu TOOLS work");
         return;
     }
-    if (!OfflineNotesSummary().empty()) {
-        g_live.SetSessionContext(NotebookSessionSummary());
+    std::string notice = DriveTakeNotice();
+    if (!OfflineNotesSummary().empty() || !notice.empty()) {
+        std::string context = NotebookSessionSummary();
+        if (!notice.empty()) {
+            context += "\nA Drive inbox note arrived for ";
+            context += notice;
+            context += ". Mention it briefly.";
+        }
+        g_live.SetSessionContext(context);
     }
     if (g_live.state() == gemini_live::State::kSpeaking) {
         g_interrupt.store(true);
@@ -601,6 +637,8 @@ void ControlTask(void*) {
                     g_volume_mode.store(false);
                 } else if (TimersAlarmActive()) {
                     TimersDismissAlarm();
+                } else if (DriveLinkActive()) {
+                    DriveCancelLinkUi();
                 } else if (OfflineActive()) {
                     OfflineClose();
                 } else if (MenuIsOpen()) {
@@ -710,7 +748,10 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "When the owner reports a measurement, call log_reading. Use recall_reading "
             "or compare_reading to look a measurement up. Keep the parts drawer with "
             "add_part, remove_part, and find_part. When the owner asks what we did "
-            "today, call daily_recap and summarize it. "
+            "today, call daily_recap and summarize it. House rule: at the end of a "
+            "work session, or when a fix lands, call write_outbox with the project, "
+            "what was done, what is next, and what to check, then grumble about the "
+            "paperwork. If the owner says file a bug report, call file_bug_report. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
     }
     return "You are " + character.name + ", " + character.personality +
@@ -779,6 +820,7 @@ extern "C" void app_main(void) {
         ESP_LOGW(TAG, "wake word unavailable; bench mode stays hands-free");
     }
     g_settings = LoadSettings();
+    DriveInit(g_settings);
     g_bench.store(g_settings.bench_mode);
     g_subs.store(g_settings.subtitles);
     if (audio_ok) {
@@ -1280,6 +1322,48 @@ extern "C" void app_main(void) {
             if (printed) cJSON_free(printed);
             cJSON_Delete(root);
             return result;
+        },
+    });
+    g_live.RegisterTool({
+        "file_bug_report",
+        "Write a bug report with the recent transcript and any error text.",
+        "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"error\":{\"type\":\"string\"}}}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string topic, error;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "topic");
+                const cJSON* e = cJSON_GetObjectItem(root, "error");
+                if (cJSON_IsString(t)) topic = t->valuestring;
+                if (cJSON_IsString(e)) error = e->valuestring;
+                cJSON_Delete(root);
+            }
+            if (error.empty()) {
+                error = g_live.last_error();
+            }
+            return DriveWriteBug(topic, error);
+        },
+    });
+    g_live.RegisterTool({
+        "write_outbox",
+        "Write a short wrap-up for the owner's other assistants.",
+        "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"done\":{\"type\":\"string\"},"
+        "\"next\":{\"type\":\"string\"},\"check\":{\"type\":\"string\"}},\"required\":[\"project\",\"done\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string project, done, next, check;
+            if (root) {
+                const cJSON* p = cJSON_GetObjectItem(root, "project");
+                const cJSON* d = cJSON_GetObjectItem(root, "done");
+                const cJSON* n = cJSON_GetObjectItem(root, "next");
+                const cJSON* c = cJSON_GetObjectItem(root, "check");
+                if (cJSON_IsString(p)) project = p->valuestring;
+                if (cJSON_IsString(d)) done = d->valuestring;
+                if (cJSON_IsString(n)) next = n->valuestring;
+                if (cJSON_IsString(c)) check = c->valuestring;
+                cJSON_Delete(root);
+            }
+            return DriveWriteOutbox(project, done, next, check);
         },
     });
     g_live.RegisterTool({

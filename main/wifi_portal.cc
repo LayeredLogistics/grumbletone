@@ -164,15 +164,20 @@ esp_err_t RootGet(httpd_req_t* req) {
         "<label>Live model id</label><input name=model value=\"" +
         HtmlEscape(pending.model.empty() ? "gemini-live-1" : pending.model) +
         "\">"
+        "<label>Drive OAuth client id</label><input name=drvid value=\"" +
+        HtmlEscape(pending.drive_client_id) +
+        "\">"
+        "<label>Drive OAuth client secret</label><input name=drvsecret type=password autocomplete=off>"
         "<button type=submit>Save and reboot</button></form>"
-        "<p>Leave the key blank to keep the key already stored.</p>"
+        "<p>Leave the key or the Drive secret blank to keep the value already stored. "
+        "The Drive client must be a TVs and Limited Input devices client, with only the drive.file scope.</p>"
         "</body></html>";
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, page.c_str(), page.size());
 }
 
 esp_err_t SavePost(httpd_req_t* req) {
-    if (req->content_len <= 0 || req->content_len > 4096) {
+    if (req->content_len <= 0 || req->content_len > 8192) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad form");
         return ESP_FAIL;
     }
@@ -189,6 +194,8 @@ esp_err_t SavePost(httpd_req_t* req) {
     std::string pass = FormValue(body, "pass");
     std::string key = FormValue(body, "key");
     std::string model = FormValue(body, "model");
+    std::string drive_id = FormValue(body, "drvid");
+    std::string drive_secret = FormValue(body, "drvsecret");
     if (ssid.empty()) {
         httpd_resp_sendstr(req, "Wi-Fi name is required.");
         return ESP_OK;
@@ -202,6 +209,12 @@ esp_err_t SavePost(httpd_req_t* req) {
     }
     if (!model.empty()) {
         pending.model = model;
+    }
+    if (!drive_id.empty()) {
+        pending.drive_client_id = drive_id;
+    }
+    if (!drive_secret.empty()) {
+        pending.drive_client_secret = drive_secret;
     }
     if (pending.api_key.empty()) {
         httpd_resp_sendstr(req, "A Gemini API key is required.");

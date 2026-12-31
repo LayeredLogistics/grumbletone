@@ -21,7 +21,9 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Parts on hand with `add_part`, `remove_part`, and `find_part`.
 - Daily recap: ask what we did today. The radio reads the ledger, notebooks, and readings.
 - Session transcripts: each talk saves the input and output text as Markdown under the active topic, with a size cap.
-- Notebook ledger in a 4 MB SPIFFS partition. Google Drive sync is not in this build; notes are Markdown and JSON so they can sync later.
+- Notebook ledger in a 4 MB SPIFFS partition.
+- Optional Google Drive sync with the `drive.file` scope only. Notebooks, readings, parts, the ledger, and transcripts go to a `Grumbletone` folder. A bug report writes `BUG-<date>-<topic>.md`.
+- Shared Drive mail: assistants append to `Grumbletone/INBOX.md`, and Grumbletone writes wrap-ups to `Grumbletone/OUTBOX.md`.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
 
 Bench mode uses the free ESP-SR wake word "Hi ESP" (`wn9_hiesp`). Say "Hi ESP", then speak. After the reply, the radio listens for the wake word again. The right button still starts push-to-talk. Turn `CONFIG_GRUMBLE_WAKE_WORD` off at build time to keep continuous hands-free listening. If the wake model fails to start, bench mode falls back to hands-free listening.
@@ -36,7 +38,7 @@ Bench mode uses the free ESP-SR wake word "Hi ESP" (`wn9_hiesp`). Say "Hi ESP", 
 | Left hold, 3 s | Power off on battery. The left button is also the power button. |
 | Both buttons, about 1 s | Open the menu. If pocket lock is on, this unlocks. |
 
-Menu items: Characters, Ledger, Tools, Timers, Subtitles, Bench mode, Volume, Wi-Fi setup, Pocket lock. Tools work with no Wi-Fi and no key: resistor bands, Ohm's law, unit conversion, capacitor codes, and a queued note for the next online session. Timers lists the reminders that are still running.
+Menu items: Characters, Ledger, Tools, Timers, Subtitles, Bench mode, Volume, Wi-Fi setup, Link Drive, Sync Drive, Pocket lock. Tools work with no Wi-Fi and no key: resistor bands, Ohm's law, unit conversion, capacitor codes, and a queued note for the next online session. Timers lists the reminders that are still running. Link Drive shows a code for google.com/device. Left hold hides that code screen while linking continues.
 
 Right button is GPIO42. Left button is GPIO1. The module BOOT button under the back cover is GPIO0 and is only for the ROM bootloader. Holding the side buttons does not matter for flashing.
 
@@ -47,7 +49,7 @@ Right button is GPIO42. Left button is GPIO1. The module BOOT button under the b
 3. The screen shows `SETUP` and an access point named `Grumbletone-XXXX`.
 4. Join that open network from a phone or laptop.
 5. Open `http://192.168.4.1`.
-6. Enter the Wi-Fi name, Wi-Fi password, and a Gemini API key. The model field can stay `gemini-live-1`.
+6. Enter the Wi-Fi name, Wi-Fi password, and a Gemini API key. The model field can stay `gemini-live-1`. Drive client id and secret are optional and can be added later.
 7. Save. The device reboots, joins Wi-Fi, and waits on the radio face.
 8. Tap the right button, speak, tap again.
 
@@ -141,6 +143,7 @@ This build was compiled, not run on the board. On first boot, check:
 9. Add a part, then ask whether it is on hand.
 10. Ask what we did today and confirm the recap mentions the note or reading.
 11. After a short talk, the topic transcript should contain the spoken text once the turn ends.
+12. If Drive is linked, say "file a bug report" and confirm a `BUG-` file appears in the `Grumbletone` folder after the next sync.
 
 ## Layout
 
@@ -148,6 +151,32 @@ This build was compiled, not run on the board. On first boot, check:
 - `main/` — AIPI Lite hardware, face, cards, sketches, menu, notebooks.
 - `preview/` — host GIFs of the face, cards, and sample sketches.
 - `release/grumbletone-aipi-lite-merged.bin` — flash at `0x0`.
+
+## Google Drive
+
+Drive sync is optional. The firmware never ships an OAuth client id or secret.
+
+1. In Google Cloud Console, create or pick a project and enable the Google Drive API.
+2. Configure the OAuth consent screen. Add the scope `https://www.googleapis.com/auth/drive.file` only.
+3. Create an OAuth client of type **TVs and Limited Input devices**.
+4. Open the setup page and enter that client id and client secret. They stay in NVS.
+5. Join Wi-Fi, open the menu, and choose Link Drive. The screen shows the verification URL and a user code.
+6. On a phone, open the URL, sign in, and enter the code. The refresh token is stored in NVS.
+
+The device asks only for `drive.file`, so it can see files it created. Sync runs in the background, retries with backoff, and does not block talking.
+
+At link time the device creates `Grumbletone/INBOX.md` and `Grumbletone/OUTBOX.md`. Each topic also gets a folder such as `Grumbletone/Tankard/` with `notes.md`, `readings.json`, and `transcript.md`.
+
+Inbox entries look like this:
+
+```
+## 2026-12-31 20:10
+Project: Tankard
+From: Tankard bot
+The left tread motor is stalling.
+```
+
+The radio imports new entries into the matching topic notebook, moves them under `## Read`, and mentions a new note at the next session. Outbox wrap-ups use the same dated heading plus `Project:`, `Done:`, `Next:`, and `Check:` lines.
 
 ## Sketch cards
 

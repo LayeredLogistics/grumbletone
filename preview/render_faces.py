@@ -441,6 +441,8 @@ MENU = [
     "BENCH MODE",
     "VOLUME",
     "WIFI SETUP",
+    "LINK DRIVE",
+    "SYNC DRIVE",
     "POCKET LOCK",
 ]
 

@@ -11,6 +11,8 @@ struct DeviceSettings {
     bool subtitles = true;
     bool bench_mode = false;
     bool pocket_lock = false;
+    std::string drive_client_id;
+    std::string drive_client_secret;
 };
 
 DeviceSettings LoadSettings();
