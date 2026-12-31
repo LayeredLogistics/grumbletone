@@ -9,6 +9,7 @@
 #include "pins.h"
 #include "settings_store.h"
 #include "sketch.h"
+#include "steps.h"
 #include "timers.h"
 #include "wake_word.h"
 #include "wifi_portal.h"
@@ -600,6 +601,8 @@ void ControlTask(void*) {
                     OfflineClose();
                 } else if (MenuIsOpen()) {
                     MenuClose();
+                } else if (StepsActive()) {
+                    StepsPrev();
                 } else if (CardsVisible()) {
                     CardsDismiss();
                 }
@@ -626,6 +629,8 @@ void ControlTask(void*) {
                     OfflineLeftTap();
                 } else if (MenuIsOpen()) {
                     MenuMove();
+                } else if (StepsActive()) {
+                    StepsNext();
                 } else {
                     CardsFlip();
                 }
@@ -695,7 +700,8 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "the bottom ticker. Prefer symbols and thick wires over tiny detail. "
             "A voltage divider, a header pinout, a wiring sketch, or a simple waveform "
             "should stay sparse and readable at 128 pixels. Use Google Search when a "
-            "fact may have changed or needs a current source. Call set_emotion when your mood changes. When the owner says jot that down "
+            "fact may have changed or needs a current source. For a repair sequence, "
+            "call start_steps. Call next_step when the owner says next. Call set_emotion when your mood changes. When the owner says jot that down "
             "or remember that, call save_note. When they name a project, call load_topic. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
     }
@@ -1024,6 +1030,49 @@ extern "C" void app_main(void) {
                 cJSON_Delete(root);
             }
             CardsPush(card);
+            return std::string("{\"ok\":true}");
+        },
+    });
+    g_live.RegisterTool({
+        "start_steps",
+        "Start a walk-me-through. One step per card. Left tap goes next, left hold goes back.",
+        "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},"
+        "\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"title\",\"steps\"]}",
+        [](const std::string& args) {
+            cJSON* root = cJSON_Parse(args.c_str());
+            std::string title;
+            std::vector<std::string> steps;
+            if (root) {
+                const cJSON* t = cJSON_GetObjectItem(root, "title");
+                if (cJSON_IsString(t)) title = t->valuestring;
+                const cJSON* arr = cJSON_GetObjectItem(root, "steps");
+                const cJSON* item = nullptr;
+                cJSON_ArrayForEach(item, arr) {
+                    if (cJSON_IsString(item)) steps.push_back(item->valuestring);
+                }
+                cJSON_Delete(root);
+            }
+            return StepsStart(title, steps);
+        },
+    });
+    g_live.RegisterTool({
+        "next_step",
+        "Advance the walk-me-through to the next step.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        [](const std::string&) { return StepsNext(); },
+    });
+    g_live.RegisterTool({
+        "prev_step",
+        "Go back one walk-me-through step.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        [](const std::string&) { return StepsPrev(); },
+    });
+    g_live.RegisterTool({
+        "stop_steps",
+        "End the walk-me-through.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        [](const std::string&) {
+            StepsStop();
             return std::string("{\"ok\":true}");
         },
     });

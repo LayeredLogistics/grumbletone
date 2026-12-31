@@ -14,6 +14,7 @@ idf_component_register(
         "battery.cc"
         "offline.cc"
         "timers.cc"
+        "steps.cc"
     INCLUDE_DIRS "."
     REQUIRES
         gemini_live

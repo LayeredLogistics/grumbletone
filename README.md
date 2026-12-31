@@ -16,6 +16,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Procedural radio face with moods, plus `set_emotion`. The dial shows battery percent from the GPIO2 sense pin. Tubes dim below about 30%, and the radio grumbles once when low and again when critical.
 - Info cards, including resistor color bands, sketch diagrams, and an optional subtitle ticker.
 - Bench timers and reminders with `set_timer`. They keep running offline, chime when done, and show in the menu.
+- Walk-me-through mode with `start_steps`. One step per card. Left tap goes next, left hold goes back, and voice can advance or end the steps.
 - Notebook ledger in a 4 MB SPIFFS partition. Google Drive sync is not in this build; notes are Markdown and JSON so they can sync later.
 - Per-topic character cards. An unknown topic gets a generated character and a tuning handoff.
 
@@ -26,12 +27,12 @@ Bench mode uses the free ESP-SR wake word "Hi ESP" (`wn9_hiesp`). Say "Hi ESP", 
 | Action | What it does |
 | --- | --- |
 | Right tap | Start talking. Tap again to send. While it is speaking, tap to interrupt and listen. |
-| Left tap | Flip through the last 20 info cards. In the menu, move to the next item. |
-| Left hold, about 1 s | Dismiss a card, leave the menu, or leave the volume screen. |
+| Left tap | Flip through the last 20 info cards. In a walk-me-through, go to the next step. In the menu, move to the next item. |
+| Left hold, about 1 s | Dismiss a card, leave the menu, or leave the volume screen. In a walk-me-through, go back one step. |
 | Left hold, 3 s | Power off on battery. The left button is also the power button. |
 | Both buttons, about 1 s | Open the menu. If pocket lock is on, this unlocks. |
 
-Menu items: Characters, Ledger, Tools, Subtitles, Bench mode, Volume, Wi-Fi setup, Pocket lock. Tools work with no Wi-Fi and no key: resistor bands, Ohm's law, unit conversion, capacitor codes, and a queued note for the next online session.
+Menu items: Characters, Ledger, Tools, Timers, Subtitles, Bench mode, Volume, Wi-Fi setup, Pocket lock. Tools work with no Wi-Fi and no key: resistor bands, Ohm's law, unit conversion, capacitor codes, and a queued note for the next online session. Timers lists the reminders that are still running.
 
 Right button is GPIO42. Left button is GPIO1. The module BOOT button under the back cover is GPIO0 and is only for the ROM bootloader. Holding the side buttons does not matter for flashing.
 
@@ -130,6 +131,8 @@ This build was compiled, not run on the board. On first boot, check:
 3. Ask for a voltage divider sketch and confirm a bold diagram card appears.
 4. Both buttons open the menu. Toggle subtitles and pocket lock.
 5. Say "jot that down" on a named topic, then "let's work on" that topic and watch for the tuning handoff.
+6. Ask for a one-minute timer, then confirm the alarm screen and chime. Dismiss it with a tap.
+7. Ask for a three-step walk-me-through. Left tap advances, left hold goes back.
 
 ## Layout
 
