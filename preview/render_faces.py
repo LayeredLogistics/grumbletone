@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import math
 import os
+import subprocess
+import tempfile
 
 from PIL import Image
 
@@ -824,8 +826,52 @@ def mood_frames(mood, count, step_ms, level_fn):
     return frames
 
 
+def host_frames(binary, mode, count):
+    frames = []
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.check_call([binary, mode, tmp, str(count)])
+        for i in range(count):
+            image = Image.open(os.path.join(tmp, f"frame_{i:03d}.ppm")).convert("RGB")
+            frames.append(image.resize((W * SCALE, H * SCALE), Image.NEAREST))
+    return frames
+
+
+def build_host_face(root):
+    gen = os.path.join(root, "preview", ".face_gen")
+    os.makedirs(gen, exist_ok=True)
+    subprocess.check_call(
+        [
+            "/usr/bin/python3",
+            os.path.join(root, "tools", "png_to_rgb565.py"),
+            os.path.join(root, "art"),
+            gen,
+        ]
+    )
+    binary = os.path.join(gen, "host_face")
+    subprocess.check_call(
+        [
+            "g++",
+            "-std=c++17",
+            "-O2",
+            "-I",
+            os.path.join(root, "main"),
+            "-I",
+            gen,
+            os.path.join(root, "preview", "host_face.cc"),
+            os.path.join(root, "preview", "host_display.cc"),
+            os.path.join(root, "main", "face.cc"),
+            os.path.join(gen, "face_art.cc"),
+            "-o",
+            binary,
+        ]
+    )
+    return binary
+
+
 def main():
     out = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(out)
+    binary = build_host_face(root)
     moods = [
         "warming",
         "idle",
@@ -839,15 +885,9 @@ def main():
         "error",
     ]
     for mood in moods:
-        def level(t, mood=mood):
-            if mood == "talking":
-                return 0.25 + 0.7 * abs(math.sin(t / 90.0))
-            if mood == "happy":
-                return 0.2 + 0.3 * abs(math.sin(t / 140.0))
-            return 0.0
-
-        frames = mood_frames(mood, 24, 80, level)
-        save_gif(os.path.join(out, f"mood_{mood}.gif"), frames, 80)
+        save_gif(os.path.join(out, f"mood_{mood}.gif"), host_frames(binary, mood, 24), 80)
+    save_gif(os.path.join(out, "knob_gag.gif"), host_frames(binary, "knob", 48), 80)
+    save_gif(os.path.join(out, "tube_pop.gif"), host_frames(binary, "tube_pop", 24), 80)
 
     frames = []
     for i in range(8):
@@ -871,12 +911,7 @@ def main():
         frames.append(cv.image())
     save_gif(os.path.join(out, "menu.gif"), frames, 120)
 
-    frames = []
-    for i in range(24):
-        cv = Canvas()
-        draw_handoff(cv, i * 80)
-        frames.append(cv.image())
-    save_gif(os.path.join(out, "handoff.gif"), frames, 80)
+    save_gif(os.path.join(out, "handoff.gif"), host_frames(binary, "handoff", 24), 80)
 
     save_gif(os.path.join(out, "sketch_divider.gif"), sketch_frames(SKETCH_DIVIDER), 140)
     save_gif(os.path.join(out, "sketch_header.gif"), sketch_frames(SKETCH_HEADER), 140)

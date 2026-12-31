@@ -6,3 +6,4 @@ dependencies.lock
 .vscode/
 *.pyc
 __pycache__/
+preview/.face_gen/

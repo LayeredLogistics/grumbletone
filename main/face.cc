@@ -1,7 +1,7 @@
 #include "face.h"
 
 #include "display.h"
-#include "pins.h"
+#include "face_art.h"
 
 #include <cmath>
 #include <cstdio>
@@ -9,177 +9,486 @@
 
 namespace {
 
-constexpr uint16_t kBg = 0;  // filled properly in FaceDraw
+constexpr int kW = 128;
+constexpr int kH = 128;
+constexpr int kEyeX = 63;
+constexpr int kEyeY = 27;
+constexpr int kNeedleX = 107;
+constexpr int kNeedleW = 14;
+constexpr int kNeedleH = 3;
+constexpr int kNeedleRestY = 47;
+constexpr int kKnobX = 6;
+constexpr int kKnobY = 106;
+constexpr int kKnobW = 18;
+constexpr int kKnobH = 18;
+
 FaceMood g_mood = FaceMood::kWarming;
 float g_dim = 1.f;
+uint16_t g_frame[kW * kH];
+uint16_t g_prev[kW * kH];
+FaceMood g_prev_mood = FaceMood::kWarming;
+uint32_t g_fade_ms = 0;
+bool g_have_prev = false;
 
-uint16_t C(uint8_t r, uint8_t g, uint8_t b) { return Rgb(r, g, b); }
+uint16_t g_knob[kKnobW * kKnobH];
+uint8_t g_knob_mask[kKnobW * kKnobH];
+uint16_t g_shaft[kKnobW * kKnobH];
+bool g_sprites_ready = false;
 
-void Plot(int x, int y, uint16_t c) { DisplayPixel(x, y, c); }
+bool g_gag = false;
+uint32_t g_gag_t0 = 0;
+bool g_gag_armed = false;
 
-void FillCircle(int cx, int cy, int r, uint16_t c) {
-    for (int y = -r; y <= r; ++y) {
-        int span = static_cast<int>(std::sqrt(static_cast<float>(r * r - y * y)));
-        DisplayFillRect(cx - span, cy + y, span * 2 + 1, 1, c);
+float g_batt_smooth = -1.f;
+int g_batt_shown = -1;
+uint32_t g_batt_shown_ms = 0;
+bool g_batt_have_stamp = false;
+
+uint16_t Rgb565(uint8_t r, uint8_t g, uint8_t b) { return Rgb(r, g, b); }
+
+void Unpack(uint16_t c, int* r, int* g, int* b) {
+    *r = (c >> 11) & 31;
+    *g = (c >> 5) & 63;
+    *b = c & 31;
+}
+
+uint16_t Pack(int r, int g, int b) {
+    if (r < 0) r = 0;
+    if (g < 0) g = 0;
+    if (b < 0) b = 0;
+    if (r > 31) r = 31;
+    if (g > 63) g = 63;
+    if (b > 31) b = 31;
+    return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+}
+
+uint16_t Scale(uint16_t c, float s) {
+    int r, g, b;
+    Unpack(c, &r, &g, &b);
+    return Pack(static_cast<int>(r * s), static_cast<int>(g * s), static_cast<int>(b * s));
+}
+
+uint16_t Blend(uint16_t a, uint16_t b, float t) {
+    int ar, ag, ab, br, bg, bb;
+    Unpack(a, &ar, &ag, &ab);
+    Unpack(b, &br, &bg, &bb);
+    return Pack(static_cast<int>(ar + (br - ar) * t), static_cast<int>(ag + (bg - ag) * t),
+                static_cast<int>(ab + (bb - ab) * t));
+}
+
+void Plot(int x, int y, uint16_t c) {
+    if ((unsigned)x < kW && (unsigned)y < kH) {
+        g_frame[y * kW + x] = c;
     }
 }
 
-void Ring(int cx, int cy, int r, uint16_t c) {
-    for (int a = 0; a < 360; a += 4) {
-        float rad = a * 3.1415926f / 180.f;
-        Plot(cx + static_cast<int>(std::cos(rad) * r), cy + static_cast<int>(std::sin(rad) * r), c);
-        Plot(cx + static_cast<int>(std::cos(rad) * (r - 1)),
-             cy + static_cast<int>(std::sin(rad) * (r - 1)), c);
+uint16_t Peek(int x, int y) {
+    if ((unsigned)x >= kW || (unsigned)y >= kH) {
+        return 0;
+    }
+    return g_frame[y * kW + x];
+}
+
+const uint16_t* FrameFor(FaceMood mood) {
+    switch (mood) {
+        case FaceMood::kTalking:
+        case FaceMood::kHappy:
+            return kFaceTalking;
+        case FaceMood::kSurprised:
+            return kFaceSurprised;
+        case FaceMood::kFedUp:
+            return kFaceFedUp;
+        case FaceMood::kError:
+            return kFaceError;
+        default:
+            return kFaceNeutral;
     }
 }
 
-void Line(int x0, int y0, int x1, int y1, uint16_t c) {
-    int dx = std::abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-    int dy = -std::abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    while (true) {
-        Plot(x0, y0, c);
-        if (x0 == x1 && y0 == y1) {
+void PrepareSprites() {
+    if (g_sprites_ready) {
+        return;
+    }
+    const uint16_t* base = kFaceNeutral;
+    uint16_t chassis = base[108 * kW + 2];
+    for (int y = 0; y < kKnobH; ++y) {
+        for (int x = 0; x < kKnobW; ++x) {
+            int sx = kKnobX + x;
+            int sy = kKnobY + y;
+            uint16_t c = (sy < kH) ? base[sy * kW + sx] : chassis;
+            g_knob[y * kKnobW + x] = c;
+            int dx = x - 9;
+            int dy = y - 8;
+            bool knob = dx * dx + dy * dy <= 64;
+            g_knob_mask[y * kKnobW + x] = knob ? 1 : 0;
+            g_shaft[y * kKnobW + x] = knob ? chassis : c;
+        }
+    }
+    // Bare shaft: a small dark post in the middle of the cleared knob.
+    for (int y = 7; y <= 11; ++y) {
+        for (int x = 7; x <= 10; ++x) {
+            g_shaft[y * kKnobW + x] = Rgb565(28, 24, 20);
+        }
+    }
+    g_sprites_ready = true;
+}
+
+void DrawEye(FaceMood mood, float audio_level, uint32_t t_ms) {
+    float glow = 0.62f;
+    float open = 0.55f;
+    switch (mood) {
+        case FaceMood::kWarming:
+            glow = 0.28f + 0.18f * (0.5f + 0.5f * std::sin(t_ms / 280.f));
+            open = 0.25f;
             break;
-        }
-        int e2 = 2 * err;
-        if (e2 >= dy) {
-            err += dy;
-            x0 += sx;
-        }
-        if (e2 <= dx) {
-            err += dx;
-            y0 += sy;
-        }
+        case FaceMood::kIdle:
+            glow = 0.58f + 0.12f * std::sin(t_ms / 640.f);
+            open = 0.48f + 0.06f * std::sin(t_ms / 900.f);
+            break;
+        case FaceMood::kListening:
+            glow = 0.95f;
+            open = 0.82f;
+            break;
+        case FaceMood::kThinking:
+            glow = 0.7f;
+            open = 0.35f + 0.25f * std::sin(t_ms / 160.f);
+            break;
+        case FaceMood::kTalking:
+        case FaceMood::kHappy:
+            glow = 0.9f;
+            open = 0.6f + audio_level * 0.3f;
+            break;
+        case FaceMood::kSurprised:
+            glow = 1.f;
+            open = 1.f;
+            break;
+        case FaceMood::kAnnoyed:
+            glow = 0.45f;
+            open = 0.22f;
+            break;
+        case FaceMood::kFedUp:
+            glow = 0.32f;
+            open = 0.12f;
+            break;
+        case FaceMood::kError:
+            glow = 0.18f;
+            open = 0.08f;
+            break;
     }
-}
+    // Idle blink: the shadow wedge snaps shut for a moment.
+    if ((mood == FaceMood::kIdle || mood == FaceMood::kListening) && (t_ms % 4200) < 140) {
+        open = 0.05f;
+        glow *= 0.7f;
+    }
+    glow *= g_dim;
 
-// 6E5 magic eye: glowing green fan with a dark shadow wedge. The wedge closes
-// as the "signal" rises. This is not a pupil.
-void DrawMagicEye(int cx, int cy, int r, float open, float glow) {
-    uint8_t g = static_cast<uint8_t>(90 + glow * 140);
-    FillCircle(cx, cy, r + 2, C(40, 28, 16));
-    Ring(cx, cy, r + 2, C(180, 140, 60));
-    FillCircle(cx, cy, r, C(10, static_cast<uint8_t>(g / 3), 12));
-
-    // Fan: bright green except inside the shadow wedge, which points upward.
-    float half = 0.15f + (1.f - open) * 1.15f;  // radians, wider when closed/dim
-    for (int y = -r; y <= r; ++y) {
-        for (int x = -r; x <= r; ++x) {
-            if (x * x + y * y > r * r) {
+    const int outer = 17;
+    const int inner = 12;
+    for (int y = -outer; y <= outer; ++y) {
+        for (int x = -outer; x <= outer; ++x) {
+            int d2 = x * x + y * y;
+            if (d2 > outer * outer) {
+                continue;
+            }
+            int px = kEyeX + x;
+            int py = kEyeY + y;
+            if (d2 > inner * inner) {
+                // Brass ring, cleaned up to a simple band.
+                uint8_t shade = static_cast<uint8_t>(150 + (x + y) % 3 * 12);
+                Plot(px, py, Rgb565(shade, static_cast<uint8_t>(shade * 0.72f), 48));
                 continue;
             }
             float ang = std::atan2(static_cast<float>(x), static_cast<float>(-y));
-            bool shadow = std::fabs(ang) < half && y < r / 3;
+            float half = 0.18f + (1.f - open) * 1.05f;
+            bool shadow = std::fabs(ang) < half;
             if (shadow) {
-                Plot(cx + x, cy + y, C(4, 18, 8));
+                Plot(px, py, Rgb565(6, 22, 10));
             } else {
-                uint8_t bright = static_cast<uint8_t>(40 + glow * 180);
-                // Slight radial falloff so the fan reads as a tube, not a disk.
-                float dist = std::sqrt(static_cast<float>(x * x + y * y)) / r;
-                uint8_t gg = static_cast<uint8_t>(bright * (1.05f - dist * 0.35f));
-                Plot(cx + x, cy + y, C(20, gg, 30));
+                float dist = std::sqrt(static_cast<float>(d2)) / inner;
+                uint8_t gg = static_cast<uint8_t>((70 + glow * 170) * (1.08f - dist * 0.28f));
+                Plot(px, py, Rgb565(18, gg, 28));
             }
         }
     }
-    // Heater glow at the center.
-    FillCircle(cx, cy, 2, C(180, 255, 140));
+    Plot(kEyeX, kEyeY, Rgb565(190, 255, 150));
+    Plot(kEyeX + 1, kEyeY, Rgb565(160, 240, 120));
 }
 
-void DrawTube(int x, int y, int h, float bright, bool popped, uint32_t t) {
-    uint16_t glass = C(60, 40, 28);
-    uint16_t glow = C(static_cast<uint8_t>(80 + bright * 160),
-                      static_cast<uint8_t>(30 + bright * 70), 8);
-    DisplayFillRect(x, y, 14, h, glass);
-    DisplayFillRect(x + 2, y + 2, 10, h - 4, C(20, 10, 6));
-    if (!popped) {
-        int gh = static_cast<int>((h - 8) * (0.35f + bright * 0.65f));
-        DisplayFillRect(x + 4, y + h - 4 - gh, 6, gh, glow);
-        // Filament.
-        Line(x + 7, y + h - 6, x + 7, y + 6, C(255, 200, 80));
-    } else {
-        DisplayFillRect(x + 3, y + 4, 8, h - 8, C(30, 24, 20));
-        // Spark and smoke.
-        int spark = (t / 80) % 3;
-        Plot(x + 6 + spark, y - 2, C(255, 240, 160));
-        Plot(x + 4, y - 4, C(255, 120, 40));
-        FillCircle(x + 8, y - 8 - static_cast<int>((t / 60) % 6), 2, C(70, 70, 70));
-        FillCircle(x + 4, y - 12 - static_cast<int>((t / 90) % 5), 2, C(50, 50, 50));
+void FlickerTubes(FaceMood mood, uint32_t t_ms, int battery) {
+    float level = 1.f;
+    if (mood == FaceMood::kWarming) {
+        level = 0.55f + 0.2f * std::sin(t_ms / 180.f);
+    } else if (mood == FaceMood::kIdle) {
+        level = 0.92f + 0.08f * std::sin(t_ms / 220.f);
+    } else if (mood == FaceMood::kError) {
+        level = 0.45f;
     }
-    DisplayFillRect(x + 1, y + h, 12, 3, C(90, 90, 90));
+    int step = static_cast<int>(t_ms / 90) % 3;
+    if (step == 0) level *= 0.86f;
+    if (step == 2) level *= 1.05f;
+    if (battery >= 0 && battery < 30) {
+        level *= 0.35f + 0.65f * (battery / 30.f);
+    }
+    level *= g_dim;
+    auto shade_rect = [&](int x0, int y0, int x1, int y1) {
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                uint16_t c = Peek(x, y);
+                int r, g, b;
+                Unpack(c, &r, &g, &b);
+                if (r > 8 && r > b + 2) {
+                    Plot(x, y, Scale(c, level));
+                }
+            }
+        }
+    };
+    shade_rect(2, 12, 32, 56);
+    shade_rect(74, 6, 100, 56);
 }
 
-void DrawKnob(int cx, int cy, float angle, int drop) {
-    int y = cy + drop;
-    FillCircle(cx, y, 7, C(70, 42, 24));
-    Ring(cx, y, 7, C(160, 110, 50));
-    int ix = cx + static_cast<int>(std::cos(angle) * 4);
-    int iy = y + static_cast<int>(std::sin(angle) * 4);
-    Line(cx, y, ix, iy, C(230, 200, 120));
-    if (drop > 2) {
-        // Motion ticks.
-        Line(cx - 10, y - 2, cx - 8, y + 2, C(200, 200, 200));
-        Line(cx + 10, y - 2, cx + 8, y + 2, C(200, 200, 200));
+void DrawNeedle(FaceMood mood, float audio_level, uint32_t t_ms, const uint16_t* base) {
+    int y = kNeedleRestY;
+    int x = kNeedleX;
+    switch (mood) {
+        case FaceMood::kWarming:
+            y = 62;
+            break;
+        case FaceMood::kListening:
+            y = 34;
+            break;
+        case FaceMood::kThinking:
+            y = 40 + static_cast<int>(std::sin(t_ms / 180.f) * 6);
+            break;
+        case FaceMood::kTalking:
+            y = 44 - static_cast<int>(audio_level * 10);
+            break;
+        case FaceMood::kHappy:
+            y = 32;
+            break;
+        case FaceMood::kSurprised: {
+            uint32_t phase = t_ms % 1400;
+            y = 28 + static_cast<int>(std::sin(t_ms / 28.f) * 4);
+            if (phase > 280) {
+                y -= 8;
+                x += 5;
+            }
+            break;
+        }
+        case FaceMood::kAnnoyed:
+            y = 58;
+            break;
+        case FaceMood::kFedUp:
+            y = 66;
+            break;
+        case FaceMood::kError:
+            y = 70;
+            break;
+        default:
+            y = kNeedleRestY + static_cast<int>(std::sin(t_ms / 700.f) * 1.5f);
+            break;
+    }
+    if (y < 22) y = 22;
+    if (y > 72) y = 72;
+
+    // Restore the dial from the base frame, then stamp the needle sprite.
+    for (int yy = 20; yy <= 76; ++yy) {
+        for (int xx = 104; xx <= 122; ++xx) {
+            g_frame[yy * kW + xx] = base[yy * kW + xx];
+        }
+    }
+    uint16_t needle = Rgb565(196, 48, 28);
+    uint16_t hi = Rgb565(232, 92, 48);
+    for (int i = 0; i < kNeedleW; ++i) {
+        Plot(x + i, y, needle);
+        Plot(x + i, y + 1, hi);
+        Plot(x + i, y + 2, needle);
     }
 }
 
-void DrawMoustache(int cx, int cy, float wiggle) {
-    uint16_t hair = C(28, 22, 18);
-    int lift = static_cast<int>(wiggle * 2);
-    // Left curl.
-    for (int i = 0; i < 16; ++i) {
-        int x = cx - 4 - i;
-        int y = cy + static_cast<int>(std::sin(i * 0.45f) * 3) - (i > 10 ? (i - 10) : 0) + lift;
-        Plot(x, y, hair);
-        Plot(x, y + 1, hair);
-        Plot(x, y - 1, C(50, 40, 32));
+void DrawBattery(int battery_percent, uint32_t t_ms) {
+    if (battery_percent >= 0) {
+        if (battery_percent > 100) battery_percent = 100;
+        if (g_batt_smooth < 0) {
+            g_batt_smooth = static_cast<float>(battery_percent);
+        } else {
+            g_batt_smooth = g_batt_smooth * 0.85f + battery_percent * 0.15f;
+        }
+        if (!g_batt_have_stamp || t_ms - g_batt_shown_ms >= 30000 || g_batt_shown < 0) {
+            g_batt_shown = static_cast<int>(g_batt_smooth + 0.5f);
+            g_batt_shown_ms = t_ms;
+            g_batt_have_stamp = true;
+        }
     }
-    // Right curl.
-    for (int i = 0; i < 16; ++i) {
-        int x = cx + 4 + i;
-        int y = cy + static_cast<int>(std::sin(i * 0.45f) * 3) - (i > 10 ? (i - 10) : 0) - lift;
-        Plot(x, y, hair);
-        Plot(x, y + 1, hair);
-        Plot(x, y - 1, C(50, 40, 32));
+
+    uint16_t chassis = Peek(100, 4);
+    for (int y = 2; y <= 10; ++y) {
+        for (int x = 104; x <= 124; ++x) {
+            Plot(x, y, chassis);
+        }
+    }
+    if (g_batt_shown < 0) {
+        return;
+    }
+    static const uint8_t kDig[10][5] = {
+        {0x7, 0x5, 0x5, 0x5, 0x7}, {0x2, 0x6, 0x2, 0x2, 0x7}, {0x7, 0x1, 0x7, 0x4, 0x7},
+        {0x7, 0x1, 0x7, 0x1, 0x7}, {0x5, 0x5, 0x7, 0x1, 0x1}, {0x7, 0x4, 0x7, 0x1, 0x7},
+        {0x7, 0x4, 0x7, 0x5, 0x7}, {0x7, 0x1, 0x1, 0x1, 0x1}, {0x7, 0x5, 0x7, 0x5, 0x7},
+        {0x7, 0x5, 0x7, 0x1, 0x7},
+    };
+    int shown = g_batt_shown;
+    if (shown < 0) shown = 0;
+    if (shown > 100) shown = 100;
+    char text[4];
+    snprintf(text, sizeof(text), "%d", shown);
+    int n = static_cast<int>(strlen(text));
+    int x = 124 - n * 4;
+    uint16_t amber = Rgb565(232, 168, 64);
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* glyph = kDig[text[i] - '0'];
+        for (int row = 0; row < 5; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                if (glyph[row] & (1 << (2 - col))) {
+                    Plot(x + col, 3 + row, amber);
+                }
+            }
+        }
+        x += 4;
     }
 }
 
-void DrawCone(int cx, int cy, int r, float open) {
-    FillCircle(cx, cy, r + 3, C(50, 36, 22));
-    Ring(cx, cy, r + 3, C(120, 90, 40));
-    // Paper cone rings. The mouth opens by stretching the inner rings.
-    int inner = 4 + static_cast<int>(open * 8);
-    for (int rr = r; rr >= inner; rr -= 3) {
-        uint8_t shade = static_cast<uint8_t>(150 - (r - rr) * 3);
-        Ring(cx, cy, rr, C(shade, static_cast<uint8_t>(shade - 30), 70));
+void TwitchMoustache(uint32_t t_ms, FaceMood mood) {
+    bool twitch = mood == FaceMood::kTalking || ((t_ms / 1800) % 5 == 0 && (t_ms % 1800) < 160);
+    if (!twitch) {
+        return;
     }
-    FillCircle(cx, cy, inner, C(30, 22, 16));
-    FillCircle(cx, cy, 2 + static_cast<int>(open * 2), C(18, 12, 8));
+    int shift = ((t_ms / 80) % 2) ? 1 : -1;
+    uint16_t row[48];
+    for (int y = 52; y <= 64; ++y) {
+        for (int x = 0; x < 48; ++x) {
+            row[x] = Peek(40 + x, y);
+        }
+        for (int x = 0; x < 48; ++x) {
+            int sx = x - shift;
+            if (sx < 0) sx = 0;
+            if (sx > 47) sx = 47;
+            Plot(40 + x, y, row[sx]);
+        }
+    }
 }
 
-void DrawDial(int x, int y, int h, float needle, float jitter, bool hopped) {
-    DisplayFillRect(x, y, 12, h, C(40, 22, 8));
-    DisplayFillRect(x + 1, y + 1, 10, h - 2, C(90, 48, 10));
-    for (int i = 0; i <= 8; ++i) {
-        int ty = y + 3 + i * (h - 6) / 8;
-        DisplayFillRect(x + 2, ty, (i % 2 == 0) ? 5 : 3, 1, C(230, 170, 60));
-    }
-    int ny = y + 3 + static_cast<int>((1.f - needle) * (h - 8));
-    int nx = x - 2 + static_cast<int>(jitter);
-    if (hopped) {
-        ny -= 6;
-        nx += 4;
-    }
-    DisplayFillRect(nx, ny, 16, 2, C(210, 30, 24));
-}
-
-void DrawWires(uint32_t t) {
-    uint16_t wire = C(40, 40, 36);
+void DrawSmoke(uint32_t t_ms) {
+    int rise = static_cast<int>((t_ms / 70) % 16);
     for (int i = 0; i < 5; ++i) {
-        int x = 28 + i * 16;
-        int sway = static_cast<int>(std::sin((t / 180.f) + i) * 3);
-        Line(x, 8, x + sway, 0, wire);
-        Line(x + sway, 0, x + sway + 3, 4, C(90, 30, 20));
+        int x = 86 + ((i * 3 + rise) % 7);
+        int y = 18 - rise / 2 - i * 2;
+        uint16_t smoke = Rgb565(static_cast<uint8_t>(90 - i * 8), static_cast<uint8_t>(86 - i * 8),
+                                static_cast<uint8_t>(80 - i * 6));
+        Plot(x, y, smoke);
+        Plot(x + 1, y, smoke);
+        Plot(x, y - 1, smoke);
+    }
+    int spark = static_cast<int>((t_ms / 50) % 4);
+    Plot(88 + spark, 16, Rgb565(255, 230, 140));
+    Plot(84, 14 - spark, Rgb565(255, 120, 40));
+}
+
+void DrawKnobGag(uint32_t t_ms, const uint16_t* base) {
+    if (!g_gag) {
+        return;
+    }
+    uint32_t dt = t_ms - g_gag_t0;
+    // Restore the knob patch from the current frame's base first.
+    for (int y = 0; y < kKnobH; ++y) {
+        for (int x = 0; x < kKnobW; ++x) {
+            int sx = kKnobX + x;
+            int sy = kKnobY + y;
+            if (sy < kH) {
+                g_frame[sy * kW + sx] = base[sy * kW + sx];
+            }
+        }
+    }
+
+    int ox = 0;
+    int oy = 0;
+    bool gone = false;
+    if (dt < 480) {
+        oy = 0;
+    } else if (dt < 800) {
+        oy = -static_cast<int>((dt - 480) / 40);
+    } else if (dt < 1400) {
+        int bounce = static_cast<int>((dt - 800) / 50);
+        oy = -8 + (bounce % 6);
+        if (oy > 0) oy = 0;
+    } else if (dt < 2800) {
+        ox = static_cast<int>((dt - 1400) / 12);
+        oy = -2 + static_cast<int>(std::sin((dt - 1400) / 40.f) * 2);
+    } else if (dt < 5200) {
+        gone = true;
+    } else if (dt < 6400) {
+        ox = 110 - static_cast<int>((dt - 5200) / 12);
+        if (ox < 0) ox = 0;
+    } else {
+        g_gag = false;
+        return;
+    }
+
+    for (int y = 0; y < kKnobH; ++y) {
+        for (int x = 0; x < kKnobW; ++x) {
+            if (!g_knob_mask[y * kKnobW + x]) {
+                continue;
+            }
+            int sx = kKnobX + x;
+            int sy = kKnobY + y;
+            if ((unsigned)sx < kW && (unsigned)sy < kH) {
+                Plot(sx, sy, g_shaft[y * kKnobW + x]);
+            }
+        }
+    }
+    if (gone) {
+        return;
+    }
+    int spin = static_cast<int>(dt / 40) % 4;
+    for (int y = 0; y < kKnobH; ++y) {
+        for (int x = 0; x < kKnobW; ++x) {
+            if (!g_knob_mask[y * kKnobW + x]) {
+                continue;
+            }
+            int rx = x;
+            int ry = y;
+            if (spin == 1) {
+                rx = kKnobW - 1 - y;
+                ry = x;
+            } else if (spin == 2) {
+                rx = kKnobW - 1 - x;
+                ry = kKnobH - 1 - y;
+            } else if (spin == 3) {
+                rx = y;
+                ry = kKnobH - 1 - x;
+            }
+            if (rx < 0 || ry < 0 || rx >= kKnobW || ry >= kKnobH) {
+                continue;
+            }
+            Plot(kKnobX + ox + rx, kKnobY + oy + ry, g_knob[y * kKnobW + x]);
+        }
+    }
+}
+
+void Present(int jolt_x, int jolt_y) {
+    uint16_t* fb = DisplayFramebuffer();
+    if (fb == nullptr) {
+        return;
+    }
+    uint16_t edge = Rgb565(18, 16, 14);
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            int sx = x - jolt_x;
+            int sy = y - jolt_y;
+            uint16_t c = edge;
+            if ((unsigned)sx < kW && (unsigned)sy < kH) {
+                c = g_frame[sy * kW + sx];
+            }
+            fb[y * kW + x] = c;
+        }
     }
 }
 
@@ -223,221 +532,117 @@ void FaceDrawBanner(const char* line) {
     if (line == nullptr) {
         return;
     }
-    DisplayFillRect(0, 118, 128, 10, C(20, 12, 6));
+    DisplayFillRect(0, 118, 128, 10, Rgb(20, 12, 6));
     int w = DisplayTextWidth(line, 1);
     int x = (128 - w) / 2;
     if (x < 1) {
         x = 1;
     }
-    DisplayText(x, 119, line, C(240, 180, 70), 1);
+    DisplayText(x, 119, line, Rgb(240, 180, 70), 1);
 }
 
 void FaceSetDim(float dim) {
-    if (dim < 0.2f) {
-        dim = 0.2f;
-    }
-    if (dim > 1.f) {
-        dim = 1.f;
-    }
+    if (dim < 0.2f) dim = 0.2f;
+    if (dim > 1.f) dim = 1.f;
     g_dim = dim;
 }
+
+void FaceKickKnobGag() { g_gag_armed = true; }
 
 void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms, int battery_percent) {
     g_mood = mood;
     if (audio_level < 0) audio_level = 0;
     if (audio_level > 1) audio_level = 1;
+    PrepareSprites();
 
-    DisplayClear(C(18, 12, 8));
-    // Bench grain.
-    for (int y = 112; y < 128; ++y) {
-        DisplayFillRect(0, y, 128, 1, C(42 + (y % 3) * 4, 28, 16));
+    const uint16_t* base = FrameFor(mood);
+    if (!g_have_prev || mood != g_prev_mood) {
+        if (g_have_prev) {
+            memcpy(g_prev, g_frame, sizeof(g_frame));
+            g_fade_ms = t_ms;
+        }
+        g_prev_mood = mood;
+        g_have_prev = true;
     }
 
-    // Chassis.
-    DisplayFillRect(6, 10, 116, 100, C(78, 84, 88));
-    DisplayFillRect(8, 12, 112, 96, C(62, 68, 72));
-    // Torn corner.
-    for (int i = 0; i < 10; ++i) {
-        DisplayFillRect(112 + (i % 3), 12 + i, 8, 1, C(18, 12, 8));
-    }
-
-    float tube = 0.45f;
-    float eye_open = 0.35f;
-    float eye_glow = 0.55f;
-    float needle = 0.45f;
-    float mouth = 0.08f;
-    switch (mood) {
-        case FaceMood::kWarming:
-            tube = 0.25f + 0.2f * (0.5f + 0.5f * std::sin(t_ms / 400.f));
-            eye_glow = 0.25f + 0.2f * std::sin(t_ms / 300.f);
-            eye_open = 0.15f;
-            needle = 0.2f;
-            break;
-        case FaceMood::kIdle:
-            tube = 0.55f;
-            eye_open = 0.4f + 0.05f * std::sin(t_ms / 700.f);
-            needle = 0.4f;
-            break;
-        case FaceMood::kListening:
-            tube = 0.7f;
-            eye_open = 0.75f;
-            eye_glow = 0.85f;
-            needle = 0.7f;
-            break;
-        case FaceMood::kThinking:
-            tube = 0.5f;
-            eye_open = 0.3f + 0.2f * std::sin(t_ms / 180.f);
-            needle = 0.55f + 0.1f * std::sin(t_ms / 220.f);
-            break;
-        case FaceMood::kTalking:
-            tube = 0.8f;
-            eye_open = 0.55f + audio_level * 0.4f;
-            eye_glow = 0.9f;
-            needle = 0.5f + audio_level * 0.3f;
-            mouth = 0.15f + audio_level * 0.85f;
-            break;
-        case FaceMood::kSurprised:
-            tube = 0.95f;
-            eye_open = 1.f;
-            eye_glow = 1.f;
-            needle = 0.9f;
-            mouth = 0.7f;
-            break;
-        case FaceMood::kAnnoyed:
-            tube = 0.4f;
-            eye_open = 0.2f;
-            needle = 0.25f;
-            mouth = 0.05f;
-            break;
-        case FaceMood::kFedUp:
-            tube = 0.3f;
-            eye_open = 0.1f;
-            eye_glow = 0.35f;
-            needle = 0.1f;
-            break;
-        case FaceMood::kHappy:
-            tube = 0.85f;
-            eye_open = 0.8f;
-            eye_glow = 0.95f;
-            needle = 0.75f;
-            mouth = 0.25f + audio_level * 0.4f;
-            break;
-        case FaceMood::kError:
-            tube = 0.15f;
-            eye_open = 0.05f;
-            eye_glow = 0.15f;
-            needle = 0.05f;
-            break;
-    }
-
-    tube *= g_dim;
-    if (battery_percent >= 0 && battery_percent < 30) {
-        // Below about 30% the heaters sag. Empty is a faint glow, not a black tube.
-        float sag = 0.28f + 0.72f * (static_cast<float>(battery_percent) / 30.f);
-        tube *= sag;
-    }
-
-    bool pop_right = mood == FaceMood::kError;
-    DrawTube(16, 16, 30, tube, false, t_ms);
-    DrawTube(78, 16, 30, tube, pop_right, t_ms);
-
-    DrawMagicEye(56, 32, 14, eye_open, eye_glow);
-
-    float jitter = 0;
-    bool hopped = false;
-    if (mood == FaceMood::kSurprised) {
-        uint32_t phase = t_ms % 1400;
-        if (phase < 700) {
-            jitter = std::sin(t_ms / 30.f) * 3.f;
-            hopped = phase > 250;
+    memcpy(g_frame, base, sizeof(g_frame));
+    if (g_fade_ms != 0 && t_ms - g_fade_ms < 180) {
+        float t = (t_ms - g_fade_ms) / 180.f;
+        for (int i = 0; i < kW * kH; ++i) {
+            g_frame[i] = Blend(g_prev[i], base[i], t);
         }
     }
-    DrawDial(108, 40, 52, needle, jitter, hopped);
-    if (battery_percent >= 0) {
-        if (battery_percent > 100) {
-            battery_percent = 100;
-        }
-        char station[8];
-        snprintf(station, sizeof(station), "%d", battery_percent);
-        int tw = DisplayTextWidth(station, 1);
-        int ny = 40 + 3 + static_cast<int>((1.f - needle) * (52 - 8));
-        int tx = 108 - tw - 2;
-        if (tx < 86) {
-            tx = 86;
-        }
-        int ty = ny - 8;
-        if (ty < 42) {
-            ty = 42;
-        }
-        if (ty > 84) {
-            ty = 84;
-        }
-        DisplayText(tx, ty, station, C(240, 180, 70), 1);
+
+    if (mood != FaceMood::kError) {
+        DrawEye(mood, audio_level, t_ms);
+    }
+    FlickerTubes(mood, t_ms, battery_percent);
+    DrawNeedle(mood, audio_level, t_ms, base);
+    DrawBattery(battery_percent, t_ms);
+    TwitchMoustache(t_ms, mood);
+    if (mood == FaceMood::kError) {
+        DrawSmoke(t_ms);
     }
 
-    DrawCone(56, 78, 22, mouth);
-    DrawMoustache(56, 58, mood == FaceMood::kTalking ? audio_level : 0.15f * std::sin(t_ms / 500.f));
-
-    float spin = t_ms / 200.f;
-    int drop_l = 0;
-    int drop_r = 0;
-    if (mood == FaceMood::kSurprised && (t_ms % 2000) > 900) {
-        drop_r = 10;
-        spin *= 2.f;
+    if (g_gag_armed) {
+        g_gag = true;
+        g_gag_t0 = t_ms;
+        g_gag_armed = false;
     }
-    if (mood == FaceMood::kFedUp) {
-        drop_l = 8;
-    }
-    DrawKnob(18, 100, spin, drop_l);
-    DrawKnob(100, 100, -spin * 0.7f, drop_r);
-
-    if (mood == FaceMood::kFedUp) {
-        DrawWires(t_ms);
+    if (mood == FaceMood::kIdle || mood == FaceMood::kHappy) {
+        DrawKnobGag(t_ms, base);
     }
 
-    // Screw heads.
-    Plot(12, 16, C(180, 180, 170));
-    Plot(116, 104, C(180, 180, 170));
+    int jolt_x = 0;
+    int jolt_y = 0;
+    if (mood == FaceMood::kSurprised || mood == FaceMood::kError) {
+        uint32_t phase = t_ms % 900;
+        if (phase < 180) {
+            jolt_x = (phase / 30) % 2 ? 2 : -2;
+            jolt_y = (phase / 40) % 2 ? 1 : -1;
+        }
+    }
+    Present(jolt_x, jolt_y);
 }
 
 void FaceDrawGuest(const char* name, uint8_t hue, float audio_level, uint32_t t_ms) {
     if (audio_level < 0) audio_level = 0;
     if (audio_level > 1) audio_level = 1;
-    DisplayClear(C(12, 10, 8));
-    uint8_t r = static_cast<uint8_t>(40 + hue);
-    uint8_t g = static_cast<uint8_t>(80 + (hue / 2));
-    uint8_t b = static_cast<uint8_t>(70 + (180 - hue) / 2);
-    FillCircle(64, 58, 40, C(r, g, b));
-    Ring(64, 58, 40, C(220, 190, 120));
-    // Simple eyes.
+    DisplayClear(Rgb(12, 10, 8));
+    uint16_t body = Rgb(static_cast<uint8_t>(40 + hue), static_cast<uint8_t>(80 + hue / 2),
+                        static_cast<uint8_t>(70 + (180 - hue) / 2));
+    DisplayFillRect(28, 24, 72, 64, body);
     int blink = ((t_ms / 200) % 20 == 0) ? 1 : 4;
-    DisplayFillRect(46, 48, 8, blink, C(20, 16, 12));
-    DisplayFillRect(74, 48, 8, blink, C(20, 16, 12));
+    DisplayFillRect(46, 48, 8, blink, Rgb(20, 16, 12));
+    DisplayFillRect(74, 48, 8, blink, Rgb(20, 16, 12));
     int mouth = 4 + static_cast<int>(audio_level * 10);
-    DisplayFillRect(52, 74, 24, mouth, C(30, 18, 14));
+    DisplayFillRect(52, 74, 24, mouth, Rgb(30, 18, 14));
     if (name) {
         int w = DisplayTextWidth(name, 1);
-        DisplayText((128 - w) / 2, 108, name, C(230, 190, 90), 1);
+        DisplayText((128 - w) / 2, 108, name, Rgb(230, 190, 90), 1);
     }
 }
 
 void FaceDrawHandoff(uint32_t t_ms) {
-    DisplayClear(C(8, 8, 8));
-    // Static.
-    uint32_t seed = t_ms * 1103515245u + 12345u;
-    for (int i = 0; i < 180; ++i) {
-        seed = seed * 1664525u + 1013904223u;
-        int x = seed % 128;
-        int y = (seed >> 8) % 128;
-        uint8_t v = 40 + (seed >> 16) % 160;
-        Plot(x, y, C(v, v, v));
+    PrepareSprites();
+    memcpy(g_frame, kFaceNeutral, sizeof(g_frame));
+    DrawEye(FaceMood::kThinking, 0.f, t_ms);
+    int sweep = static_cast<int>((t_ms / 12) % 148) - 10;
+    uint32_t seed = t_ms * 1664525u + 1013904223u;
+    for (int y = 0; y < kH; ++y) {
+        int dist = y - sweep;
+        if (dist < 0) dist = -dist;
+        if (dist > 7) {
+            continue;
+        }
+        for (int x = 0; x < kW; ++x) {
+            seed = seed * 1664525u + 1013904223u;
+            uint8_t v = static_cast<uint8_t>(40 + (seed >> 16) % 180);
+            if (dist < 3 || (seed & 1)) {
+                Plot(x, y, Rgb(v, v, v));
+            }
+        }
     }
-    // Sweeping dial.
-    int cx = 64, cy = 64, r = 36;
-    Ring(cx, cy, r, C(220, 150, 40));
-    float ang = (t_ms % 1200) / 1200.f * 3.1415926f - 3.1415926f;
-    int x = cx + static_cast<int>(std::cos(ang) * (r - 4));
-    int y = cy + static_cast<int>(std::sin(ang) * (r - 4));
-    Line(cx, cy, x, y, C(230, 40, 30));
-    DisplayText(28, 108, "TUNING", C(240, 180, 70), 1);
+    Present(0, 0);
+    DisplayText(40, 118, "TUNING", Rgb(240, 180, 70), 1);
 }

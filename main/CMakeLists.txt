@@ -1,3 +1,15 @@
+set(FACE_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/face_gen")
+set(FACE_ART_CC "${FACE_GEN_DIR}/face_art.cc")
+file(MAKE_DIRECTORY "${FACE_GEN_DIR}")
+execute_process(
+    COMMAND /usr/bin/python3 "${CMAKE_CURRENT_LIST_DIR}/../tools/png_to_rgb565.py"
+            "${CMAKE_CURRENT_LIST_DIR}/../art" "${FACE_GEN_DIR}"
+    RESULT_VARIABLE FACE_ART_RESULT
+)
+if(NOT FACE_ART_RESULT EQUAL 0)
+    message(FATAL_ERROR "face art conversion failed")
+endif()
+
 idf_component_register(
     SRCS
         "main.cc"
@@ -6,6 +18,7 @@ idf_component_register(
         "wifi_portal.cc"
         "settings_store.cc"
         "face.cc"
+        "${FACE_ART_CC}"
         "cards.cc"
         "menu.cc"
         "notebooks.cc"
@@ -22,7 +35,7 @@ idf_component_register(
         "quiet.cc"
         "mood.cc"
         "ota.cc"
-    INCLUDE_DIRS "."
+    INCLUDE_DIRS "." "${CMAKE_CURRENT_BINARY_DIR}/face_gen"
     REQUIRES
         gemini_live
         espressif__esp-sr

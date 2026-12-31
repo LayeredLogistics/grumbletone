@@ -507,6 +507,9 @@ void UiTask(void*) {
         }
         DrawStatus();
         if (antic && antic[0] && idle) {
+            if (strcmp(antic, "KNOBS") == 0) {
+                FaceKickKnobGag();
+            }
             FaceDrawBanner(antic);
             DisplayFlush();
         }

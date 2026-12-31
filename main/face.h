@@ -23,6 +23,7 @@ const char* FaceMoodName(FaceMood mood);
 // battery_percent is 0..100, or negative when the sense reading is not ready.
 void FaceSetDim(float dim);
 void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms, int battery_percent = -1);
+void FaceKickKnobGag();
 
 // Overlay helpers used by cards, menu, and the setup screen.
 void FaceDrawBanner(const char* line);

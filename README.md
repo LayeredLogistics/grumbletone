@@ -13,7 +13,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Session resumption, context-window compression, and reconnect after `goAway`.
 - Gemini Live extras enabled for `gemini-live-1`: Google Search beside the function tools, input and output transcription, and proactive audio. Code execution and affective dialog are not supported on this Live model, so they stay off.
 - Barge-in: tap the right button while it is talking to interrupt and listen.
-- Procedural radio face with moods, plus `set_emotion`. The dial shows battery percent from the GPIO2 sense pin. Tubes dim below about 30%, and the radio grumbles once when low and again when critical.
+- Bitmap radio face from the approved Direction A art, with moods, plus `set_emotion`. Idle, listening, thinking, and warming use the neutral face with overlays. Talking uses the happy talking frame. Surprised, fed up, and error use their own frames. The magic eye is a green fan with a moving shadow wedge. Battery percent sits in small amber digits at the top right, updated at most every 30 seconds. Tubes dim below about 30%, and the radio grumbles once when low and again when critical.
 - Info cards, including resistor color bands, sketch diagrams, and an optional subtitle ticker.
 - Bench timers and reminders with `set_timer`. They keep running offline, chime when done, and show in the menu.
 - Walk-me-through mode with `start_steps`. One step per card. Left tap goes next, left hold goes back, and voice can advance or end the steps.
@@ -82,7 +82,7 @@ The merged image includes the bootloader, partition table, OTA data, the app at 
 
 The app fits either 3 MB OTA slot. Notebooks use the 4 MB `storage` partition. The Hi ESP model sits in the 1 MB `model` partition and is included in the merged image. This layout replaces the earlier factory partition, so the first flash of this build must be the full merged image at `0x0`.
 
-Host previews of the face, cards, and sample sketches are in `preview/`. Rebuild them with `/usr/bin/python3 preview/render_faces.py`.
+Host previews of the face, cards, and sample sketches are in `preview/`. The face GIFs, including the knob gag, tube pop, and handoff, are rendered by the firmware face code. Rebuild them with `/usr/bin/python3 preview/render_faces.py`. The build converts `art/` PNGs to RGB565 arrays with `tools/png_to_rgb565.py`.
 
 ## Flashing
 
