@@ -20,6 +20,7 @@
 #include <esp_netif_sntp.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/task.h>
 #include <nvs_flash.h>
 
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -54,12 +56,34 @@ std::atomic<int64_t> g_tool_mood_until{0};
 std::atomic<bool> g_locked{false};
 std::atomic<bool> g_volume_mode{false};
 std::atomic<bool> g_handoff{false};
+std::atomic<bool> g_bench{false};
+std::atomic<bool> g_subs{true};
+std::atomic<bool> g_hw_error{false};
 CharacterCard g_character;
+std::mutex g_ui_mu;
+std::mutex g_play_mu;
+QueueHandle_t g_talk_q = nullptr;
+
+enum TalkCmd : uint8_t { kTalkBegin = 1, kTalkEnd = 2 };
 
 void HoldPower() {
+    // A previous shutdown may have left GPIO10 held. Release that hold before
+    // driving the latch high, or a USB reset can come back with the rail cut.
+    rtc_gpio_hold_dis(POWER_CONTROL_PIN);
     rtc_gpio_init(POWER_CONTROL_PIN);
     rtc_gpio_set_direction(POWER_CONTROL_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
     rtc_gpio_set_level(POWER_CONTROL_PIN, 1);
+}
+
+// Runs before app_main so the battery latch is high as soon as C runtime starts.
+__attribute__((constructor)) void EarlyHoldPower() { HoldPower(); }
+
+void SetStatus(const char* status, const std::string& detail = {}) {
+    std::lock_guard<std::mutex> lock(g_ui_mu);
+    g_status = status ? status : "";
+    if (!detail.empty() || status == nullptr) {
+        g_detail = detail;
+    }
 }
 
 void PowerOff() {
@@ -71,6 +95,10 @@ void PowerOff() {
 }
 
 void PlayPush(const int16_t* samples, size_t count) {
+    if (g_play == nullptr || samples == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_play_mu);
     size_t w = g_play_w.load();
     size_t r = g_play_r.load();
     for (size_t i = 0; i < count; ++i) {
@@ -85,17 +113,19 @@ void PlayPush(const int16_t* samples, size_t count) {
 }
 
 void PlayClear() {
+    std::lock_guard<std::mutex> lock(g_play_mu);
     g_play_r.store(g_play_w.load());
 }
 
 // 24 kHz -> 16 kHz by linear interpolation. 3 input samples become 2.
-void Downsample24to16(const int16_t* in, int in_count, std::vector<int16_t>& out) {
-    out.clear();
-    if (in_count < 2) {
-        return;
+int Downsample24to16(const int16_t* in, int in_count, int16_t* out, int out_cap) {
+    if (in_count < 2 || out == nullptr) {
+        return 0;
     }
     int out_count = (in_count * 2) / 3;
-    out.resize(out_count);
+    if (out_count > out_cap) {
+        out_count = out_cap;
+    }
     for (int i = 0; i < out_count; ++i) {
         float src = i * 1.5f;
         int i0 = static_cast<int>(src);
@@ -103,41 +133,70 @@ void Downsample24to16(const int16_t* in, int in_count, std::vector<int16_t>& out
         float frac = src - i0;
         out[i] = static_cast<int16_t>(in[i0] * (1.f - frac) + in[i1] * frac);
     }
+    return out_count;
 }
 
 void AudioTask(void*) {
-    std::vector<int16_t> mic(kFrame);
-    std::vector<int16_t> spk(kFrame);
-    std::vector<int16_t> up;
+    int16_t mic[kFrame];
+    int16_t spk[kFrame];
+    int16_t up[kFrame];
     while (true) {
-        if (AudioHwRead(mic.data(), kFrame) != kFrame) {
+        if (!AudioHwReady() || AudioHwRead(mic, kFrame) != kFrame) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
         if (g_interrupt.exchange(false)) {
             PlayClear();
         }
-        bool speaking = false;
-        size_t r = g_play_r.load();
-        size_t w = g_play_w.load();
-        for (int i = 0; i < kFrame; ++i) {
-            if (r == w) {
-                spk[i] = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_play_mu);
+            size_t r = g_play_r.load();
+            size_t w = g_play_w.load();
+            for (int i = 0; i < kFrame; ++i) {
+                if (g_play == nullptr || r == w) {
+                    spk[i] = 0;
+                } else {
+                    spk[i] = g_play[r];
+                    r = (r + 1) % kPlayCap;
+                }
+            }
+            g_play_r.store(r);
+        }
+        AudioHwWrite(spk, kFrame);
+
+        // PushMic only queues. TLS send happens on the Gemini send task.
+        bool send_mic = g_talking.load() || g_bench.load();
+        if (send_mic && g_live.session_open()) {
+            int n = Downsample24to16(mic, kFrame, up, kFrame);
+            g_live.PushMic(up, n);
+        }
+    }
+}
+
+void TalkTask(void*) {
+    TalkCmd cmd = kTalkBegin;
+    while (true) {
+        if (xQueueReceive(g_talk_q, &cmd, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (cmd == kTalkBegin) {
+            SetStatus("CONNECT");
+            g_live.BeginTalk();
+            if (!g_live.session_open()) {
+                g_talking.store(false);
+                SetStatus("ERROR", g_live.last_error());
+                g_state_mood = FaceMood::kError;
             } else {
-                spk[i] = g_play[r];
-                r = (r + 1) % kPlayCap;
-                speaking = true;
+                g_talking.store(true);
+                SetStatus("LISTEN");
+            }
+        } else if (cmd == kTalkEnd) {
+            g_live.EndTalk();
+            g_talking.store(false);
+            if (g_live.state() != gemini_live::State::kError) {
+                SetStatus("THINK");
             }
         }
-        g_play_r.store(r);
-        AudioHwWrite(spk.data(), kFrame);
-
-        bool send_mic = g_talking.load() || g_settings.bench_mode;
-        if (send_mic && g_live.session_open()) {
-            Downsample24to16(mic.data(), kFrame, up);
-            g_live.PushMic(up.data(), up.size());
-        }
-        (void)speaking;
     }
 }
 
@@ -145,9 +204,41 @@ bool ButtonDown(gpio_num_t pin) {
     return gpio_get_level(pin) == 0;
 }
 
+void DrawHint(const std::string& hint) {
+    if (hint.empty()) {
+        return;
+    }
+    // Two short lines above the banner. The 5x7 font fits 21 characters.
+    std::string line1 = hint.substr(0, 21);
+    std::string line2;
+    if (hint.size() > 21) {
+        line2 = hint.substr(21, 21);
+    }
+    DisplayFillRect(0, 100, 128, 18, Rgb(20, 12, 6));
+    DisplayText(2, 101, line1.c_str(), Rgb(240, 200, 120), 1);
+    if (!line2.empty()) {
+        DisplayText(2, 110, line2.c_str(), Rgb(240, 200, 120), 1);
+    }
+}
+
 void DrawStatus() {
     uint32_t t = static_cast<uint32_t>(esp_timer_get_time() / 1000);
-    if (g_status == "SETUP") {
+    std::string status;
+    std::string detail;
+    CharacterCard character;
+    FaceMood state_mood;
+    FaceMood tool_mood;
+    int64_t tool_until;
+    {
+        std::lock_guard<std::mutex> lock(g_ui_mu);
+        status = g_status;
+        detail = g_detail;
+        character = g_character;
+        state_mood = g_state_mood;
+        tool_mood = g_tool_mood;
+        tool_until = g_tool_mood_until.load();
+    }
+    if (status == "SETUP") {
         DisplayClear(Rgb(12, 8, 6));
         DisplayText(8, 8, "SETUP", Rgb(240, 180, 70), 2);
         DisplayText(4, 36, "JOIN WIFI", Rgb(200, 180, 120), 1);
@@ -188,31 +279,37 @@ void DrawStatus() {
     }
     if (CardsVisible()) {
         CardsDraw();
-        if (g_settings.subtitles) {
+        if (g_subs.load()) {
             TickerDraw(t);
         }
         DisplayFlush();
         return;
     }
-    if (g_character.face != "radio" && !g_character.face.empty()) {
-        FaceDrawGuest(g_character.name.c_str(), g_character.hue, g_live.output_level(), t);
-        if (g_settings.subtitles) {
+    if (character.face != "radio" && !character.face.empty() && status != "ERROR") {
+        FaceDrawGuest(character.name.c_str(), character.hue, g_live.output_level(), t);
+        if (g_subs.load()) {
             TickerDraw(t);
         }
         DisplayFlush();
         return;
     }
-    FaceMood mood = g_state_mood;
-    if (esp_timer_get_time() < g_tool_mood_until.load()) {
-        mood = g_tool_mood;
+    FaceMood mood = state_mood;
+    if (status == "ERROR" || g_hw_error.load()) {
+        mood = FaceMood::kError;
+    } else if (esp_timer_get_time() < tool_until) {
+        mood = tool_mood;
     }
     FaceDraw(mood, g_live.output_level(), t);
-    if (g_settings.subtitles && g_status != "SETUP" && g_status != "WIFI" && g_status != "WARMING") {
-        TickerDraw(t);
-    }
-    if (g_status == "SETUP" || g_status == "WIFI" || g_status == "WARMING" || g_status == "ERROR" ||
-        !g_settings.subtitles) {
-        FaceDrawBanner(g_status.c_str());
+    if (status == "ERROR" || g_hw_error.load()) {
+        DrawHint(detail.empty() ? "Tap right to retry" : detail);
+        FaceDrawBanner("ERROR");
+    } else {
+        if (g_subs.load() && status != "SETUP" && status != "WIFI" && status != "WARMING") {
+            TickerDraw(t);
+        }
+        if (status == "SETUP" || status == "WIFI" || status == "WARMING" || !g_subs.load()) {
+            FaceDrawBanner(status.c_str());
+        }
     }
     DisplayFlush();
 }
@@ -229,8 +326,11 @@ void ApplyMenuChoice() {
         case 0: {  // Characters
             InfoCard card;
             card.title = "CHARACTERS";
-            card.value = g_character.name;
-            card.detail = g_character.voice;
+            {
+                std::lock_guard<std::mutex> lock(g_ui_mu);
+                card.value = g_character.name;
+                card.detail = g_character.voice;
+            }
             for (const auto& character : CharacterList()) {
                 card.lines.push_back(character.name);
             }
@@ -256,6 +356,7 @@ void ApplyMenuChoice() {
         }
         case 2:
             g_settings.subtitles = !g_settings.subtitles;
+            g_subs.store(g_settings.subtitles);
             SaveSettings(g_settings);
             if (!g_settings.subtitles) {
                 TickerClear();
@@ -263,6 +364,7 @@ void ApplyMenuChoice() {
             break;
         case 3:
             g_settings.bench_mode = !g_settings.bench_mode;
+            g_bench.store(g_settings.bench_mode);
             SaveSettings(g_settings);
             g_live.SetInputMode(g_settings.bench_mode ? gemini_live::InputMode::kOpenMic
                                                       : gemini_live::InputMode::kPushToTalk);
@@ -274,7 +376,7 @@ void ApplyMenuChoice() {
             break;
         case 5:
             MenuClose();
-            g_status = "SETUP";
+            SetStatus("SETUP");
             WifiStartSetupPortal(g_settings);
             break;
         case 6:
@@ -287,16 +389,23 @@ void ApplyMenuChoice() {
 }
 
 void StartTalk() {
-    if (g_locked.load()) {
+    if (g_locked.load() || g_talk_q == nullptr) {
         return;
     }
-    g_status = "CONNECT";
     if (g_live.state() == gemini_live::State::kSpeaking) {
         g_interrupt.store(true);
     }
-    g_live.BeginTalk();
-    g_talking.store(true);
-    g_status = "LISTEN";
+    // Network bring-up can take many seconds. Keep it off the button task.
+    TalkCmd cmd = kTalkBegin;
+    xQueueSend(g_talk_q, &cmd, 0);
+}
+
+void StopTalk() {
+    if (g_talk_q == nullptr) {
+        return;
+    }
+    TalkCmd cmd = kTalkEnd;
+    xQueueSend(g_talk_q, &cmd, 0);
 }
 
 void ControlTask(void*) {
@@ -396,9 +505,7 @@ void ControlTask(void*) {
                 } else if (!g_talking.load()) {
                     StartTalk();
                 } else {
-                    g_live.EndTalk();
-                    g_talking.store(false);
-                    g_status = "THINK";
+                    StopTalk();
                 }
             }
         }
@@ -440,7 +547,10 @@ std::string PersonaPrompt(const CharacterCard& character) {
 }
 
 void ApplyCharacter(const CharacterCard& character) {
-    g_character = character;
+    {
+        std::lock_guard<std::mutex> lock(g_ui_mu);
+        g_character = character;
+    }
     gemini_live::Persona persona;
     persona.system_prompt = PersonaPrompt(character);
     persona.voice_name = character.voice;
@@ -455,8 +565,11 @@ extern "C" void app_main(void) {
 
     esp_err_t nvs = nvs_flash_init();
     if (nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ESP_ERROR_CHECK(nvs_flash_init());
+        nvs_flash_erase();
+        nvs = nvs_flash_init();
+    }
+    if (nvs != ESP_OK) {
+        ESP_LOGE(TAG, "NVS init failed: %s", esp_err_to_name(nvs));
     }
 
     gpio_config_t buttons = {};
@@ -470,38 +583,56 @@ extern "C" void app_main(void) {
     usb.pin_bit_mask = 1ULL << POWER_USB_DETECT_PIN;
     gpio_config(&usb);
 
-    DisplayInit();
-    g_status = "WARMING";
-    g_detail = "Tubes coming up";
-    DrawStatus();
+    bool display_ok = DisplayInit();
+    SetStatus("WARMING", "Tubes coming up");
+    if (display_ok) {
+        DrawStatus();
+    }
 
     MountStorage();
     NotebooksInit();
-    AudioHwInit();
+    bool audio_ok = AudioHwInit();
     g_settings = LoadSettings();
-    AudioHwSetVolume(g_settings.volume);
+    g_bench.store(g_settings.bench_mode);
+    g_subs.store(g_settings.subtitles);
+    if (audio_ok) {
+        AudioHwSetVolume(g_settings.volume);
+    }
 
     g_play = static_cast<int16_t*>(
         heap_caps_malloc(kPlayCap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (g_play == nullptr) {
+        g_play = static_cast<int16_t*>(malloc(kPlayCap * sizeof(int16_t)));
+    }
 
-    xTaskCreate(UiTask, "ui", 4096, nullptr, 3, nullptr);
+    if (display_ok) {
+        xTaskCreate(UiTask, "ui", 6144, nullptr, 3, nullptr);
+    }
+
+    if (!audio_ok || g_play == nullptr) {
+        g_hw_error.store(true);
+        SetStatus("ERROR", audio_ok ? "Playback buffer failed" : "Audio codec failed");
+    }
 
     if (!SettingsReady(g_settings)) {
-        g_status = "SETUP";
-        g_detail = "Join the setup Wi-Fi\nshown after AP starts";
-        DrawStatus();
+        SetStatus("SETUP", "Join the setup Wi-Fi");
+        if (display_ok) {
+            DrawStatus();
+        }
         // Portal updates the screen once the AP name exists. Start it after a
         // short paint; WifiStartSetupPortal fills the AP name internally first.
         WifiStartSetupPortal(g_settings);
     }
 
-    g_status = "WIFI";
-    g_detail = g_settings.wifi_ssid;
-    DrawStatus();
-    if (!WifiConnect(g_settings, 20000)) {
-        g_status = "SETUP";
-        g_detail = "Wi-Fi failed.\nOpening setup portal";
+    SetStatus("WIFI", g_settings.wifi_ssid);
+    if (display_ok) {
         DrawStatus();
+    }
+    if (!WifiConnect(g_settings, 20000)) {
+        SetStatus("SETUP", "Wi-Fi failed. Opening setup");
+        if (display_ok) {
+            DrawStatus();
+        }
         WifiStartSetupPortal(g_settings);
     }
 
@@ -518,6 +649,10 @@ extern "C" void app_main(void) {
 
     gemini_live::Callbacks cb;
     cb.on_state = [](gemini_live::State state) {
+        if (g_hw_error.load()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(g_ui_mu);
         switch (state) {
             case gemini_live::State::kConnecting:
                 g_status = "CONNECT";
@@ -550,11 +685,16 @@ extern "C" void app_main(void) {
     cb.on_audio = [](const int16_t* samples, size_t count) { PlayPush(samples, count); };
     cb.on_interrupt_playback = []() { g_interrupt.store(true); };
     cb.on_error = [](const std::string& message) {
+        if (g_hw_error.load()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(g_ui_mu);
         g_status = "ERROR";
+        g_state_mood = FaceMood::kError;
         g_detail = message;
     };
     cb.on_output_transcript = [](const std::string& text) {
-        if (g_settings.subtitles) {
+        if (g_subs.load()) {
             TickerSet(text);
         }
     };
@@ -576,6 +716,7 @@ extern "C" void app_main(void) {
             cJSON* root = cJSON_Parse(args.c_str());
             const cJSON* emotion = root ? cJSON_GetObjectItem(root, "emotion") : nullptr;
             if (cJSON_IsString(emotion)) {
+                std::lock_guard<std::mutex> lock(g_ui_mu);
                 g_tool_mood = FaceMoodFromName(emotion->valuestring);
                 g_tool_mood_until.store(esp_timer_get_time() + 4000000);
             }
@@ -703,12 +844,18 @@ extern "C" void app_main(void) {
         },
     });
 
-    g_status = "IDLE";
-    g_state_mood = FaceMood::kIdle;
-    g_detail = "Right button talks";
+    if (!g_hw_error.load()) {
+        SetStatus("IDLE", "Right button talks");
+        std::lock_guard<std::mutex> lock(g_ui_mu);
+        g_state_mood = FaceMood::kIdle;
+    }
 
-    xTaskCreatePinnedToCore(AudioTask, "audio", 8192, nullptr, 6, nullptr, 1);
-    xTaskCreate(ControlTask, "control", 6144, nullptr, 5, nullptr);
+    g_talk_q = xQueueCreate(4, sizeof(TalkCmd));
+    if (audio_ok) {
+        xTaskCreatePinnedToCore(AudioTask, "audio", 8192, nullptr, 6, nullptr, 1);
+    }
+    xTaskCreate(TalkTask, "talk", 12288, nullptr, 5, nullptr);
+    xTaskCreate(ControlTask, "control", 8192, nullptr, 5, nullptr);
 
     ESP_LOGI(TAG, "Grumbletone ready");
 }

@@ -100,6 +100,14 @@ esptool.py --chip esp32s3 --baud 460800 write_flash 0x0 release/grumbletone-aipi
 esptool.py --chip esp32s3 write_flash 0x0 aipi_factory.bin
 ```
 
+## If something fails
+
+A missing Wi-Fi name or API key opens the setup portal. It does not reboot in a loop.
+
+A failed Gemini connection, a rejected key, or a dropped link shows the popped-tube error face and a short hint. Tap the right button to try again.
+
+A codec or display init failure stays on that error face. The firmware does not abort and restart.
+
 ## First hardware checks
 
 This build was compiled, not run on the board. On first boot, check:
@@ -107,8 +115,9 @@ This build was compiled, not run on the board. On first boot, check:
 - The picture is upright and the colors are not swapped. The panel init follows xiaozhi's ST7789 setup: swap XY, mirror X, BGR. One community dump called the panel ST7735. If the screen is noise, that init is the first thing to revisit.
 - Right button talks, left button flips cards.
 - Speaker and mic both work. The codec runs at 24 kHz; mic audio is resampled to 16 kHz for Gemini.
-- On battery, the unit stays on. GPIO10 is the power-hold latch and is driven high at boot.
+- On battery, the unit stays on. GPIO10 is the power-hold latch and is driven high before `app_main`.
 - GPIO8 reports USB present. It is not a fuel gauge.
+- If the face shows ERROR, read the hint under the tubes. A bad key or model id should say so, then wait for a right-button tap.
 
 ## Test first
 

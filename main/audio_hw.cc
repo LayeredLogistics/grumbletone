@@ -23,9 +23,13 @@ const audio_codec_if_t* codec_if = nullptr;
 const audio_codec_gpio_if_t* gpio_if = nullptr;
 esp_codec_dev_handle_t dev = nullptr;
 int volume = 70;
+bool ready = false;
 }  // namespace
 
-void AudioHwInit() {
+bool AudioHwReady() { return ready; }
+
+bool AudioHwInit() {
+    ready = false;
     i2c_master_bus_config_t i2c_bus_cfg = {};
     i2c_bus_cfg.i2c_port = I2C_NUM_0;
     i2c_bus_cfg.sda_io_num = AUDIO_CODEC_I2C_SDA_PIN;
@@ -33,13 +37,19 @@ void AudioHwInit() {
     i2c_bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
     i2c_bus_cfg.glitch_ignore_cnt = 7;
     i2c_bus_cfg.flags.enable_internal_pullup = true;
-    ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus));
+    if (i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus) != ESP_OK) {
+        ESP_LOGE(TAG, "I2C bus init failed");
+        return false;
+    }
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = 6;
     chan_cfg.dma_frame_num = 240;
     chan_cfg.auto_clear = true;
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle, &rx_handle));
+    if (i2s_new_channel(&chan_cfg, &tx_handle, &rx_handle) != ESP_OK) {
+        ESP_LOGE(TAG, "I2S channel init failed");
+        return false;
+    }
 
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(AUDIO_SAMPLE_RATE),
@@ -55,10 +65,12 @@ void AudioHwInit() {
             },
     };
     std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_enable(tx_handle));
-    ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
+    if (i2s_channel_init_std_mode(tx_handle, &std_cfg) != ESP_OK ||
+        i2s_channel_init_std_mode(rx_handle, &std_cfg) != ESP_OK ||
+        i2s_channel_enable(tx_handle) != ESP_OK || i2s_channel_enable(rx_handle) != ESP_OK) {
+        ESP_LOGE(TAG, "I2S start failed");
+        return false;
+    }
 
     audio_codec_i2s_cfg_t i2s_cfg = {
         .port = I2S_NUM_0,
@@ -74,6 +86,10 @@ void AudioHwInit() {
         .bus_handle = i2c_bus,
     };
     ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
+    if (data_if == nullptr || ctrl_if == nullptr) {
+        ESP_LOGE(TAG, "codec interface init failed");
+        return false;
+    }
 
     // Hold the ES8311 digital blocks in reset briefly, matching the xiaozhi
     // AIPI Lite bring-up sequence.
@@ -93,7 +109,7 @@ void AudioHwInit() {
     codec_if = es8311_codec_new(&es8311_cfg);
     if (codec_if == nullptr) {
         ESP_LOGE(TAG, "ES8311 init failed");
-        return;
+        return false;
     }
 
     esp_codec_dev_cfg_t dev_cfg = {
@@ -109,16 +125,21 @@ void AudioHwInit() {
         .sample_rate = AUDIO_SAMPLE_RATE,
         .mclk_multiple = 0,
     };
-    ESP_ERROR_CHECK(esp_codec_dev_open(dev, &fs));
-    ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(dev, 30.0));
-    ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev, volume));
+    if (dev == nullptr || esp_codec_dev_open(dev, &fs) != ESP_CODEC_DEV_OK) {
+        ESP_LOGE(TAG, "ES8311 open failed");
+        return false;
+    }
+    esp_codec_dev_set_in_gain(dev, 30.0);
+    esp_codec_dev_set_out_vol(dev, volume);
 
     gpio_config_t pa = {};
     pa.mode = GPIO_MODE_OUTPUT;
     pa.pin_bit_mask = 1ULL << AUDIO_CODEC_PA_PIN;
     gpio_config(&pa);
     gpio_set_level(AUDIO_CODEC_PA_PIN, 1);
+    ready = true;
     ESP_LOGI(TAG, "ES8311 open at %d Hz", AUDIO_SAMPLE_RATE);
+    return true;
 }
 
 void AudioHwSetVolume(int v) {

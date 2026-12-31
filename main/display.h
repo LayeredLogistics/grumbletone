@@ -2,7 +2,10 @@
 
 #include <cstdint>
 
-void DisplayInit();
+// Returns false if the panel or framebuffer could not be started. Callers must
+// not abort: a dark screen is recoverable, a reboot loop is not.
+bool DisplayInit();
+bool DisplayReady();
 void DisplaySetBacklight(int percent);
 uint16_t* DisplayFramebuffer();
 void DisplayFlush();

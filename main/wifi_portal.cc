@@ -7,10 +7,13 @@
 #include <esp_log.h>
 #include <esp_mac.h>
 #include <esp_netif.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <lwip/sockets.h>
+
+#include <unistd.h>
 
 #include <cstring>
 #include <string>
@@ -23,18 +26,41 @@ namespace {
 constexpr EventBits_t kGotIpBit = BIT0;
 EventGroupHandle_t wifi_events = nullptr;
 bool connected = false;
+bool sta_reconnect = false;
+int reconnect_backoff_ms = 1000;
+esp_timer_handle_t reconnect_timer = nullptr;
 std::string ap_name;
 DeviceSettings pending;
 bool portal_saved = false;
 
+void ReconnectLater(void*) {
+    if (sta_reconnect) {
+        esp_wifi_connect();
+    }
+}
+
+void ScheduleReconnect() {
+    if (!sta_reconnect || reconnect_timer == nullptr) {
+        return;
+    }
+    esp_timer_stop(reconnect_timer);
+    esp_timer_start_once(reconnect_timer, static_cast<uint64_t>(reconnect_backoff_ms) * 1000);
+    if (reconnect_backoff_ms < 8000) {
+        reconnect_backoff_ms *= 2;
+    }
+}
+
 void OnWifi(void*, esp_event_base_t base, int32_t id, void* data) {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        if (sta_reconnect) {
+            esp_wifi_connect();
+        }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         connected = false;
-        esp_wifi_connect();
+        ScheduleReconnect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         connected = true;
+        reconnect_backoff_ms = 1000;
         if (wifi_events) {
             xEventGroupSetBits(wifi_events, kGotIpBit);
         }
@@ -48,9 +74,24 @@ void EnsureNetif() {
     if (ready) {
         return;
     }
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    if (esp_netif_init() != ESP_OK) {
+        ESP_LOGE(TAG, "netif init failed");
+        return;
+    }
+    esp_err_t loop = esp_event_loop_create_default();
+    if (loop != ESP_OK && loop != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "event loop failed");
+        return;
+    }
     wifi_events = xEventGroupCreate();
+    const esp_timer_create_args_t timer_args = {
+        .callback = &ReconnectLater,
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_re",
+        .skip_unhandled_events = true,
+    };
+    esp_timer_create(&timer_args, &reconnect_timer);
     ready = true;
 }
 
@@ -131,16 +172,19 @@ esp_err_t RootGet(httpd_req_t* req) {
 }
 
 esp_err_t SavePost(httpd_req_t* req) {
-    if (req->content_len <= 0 || req->content_len > 2048) {
+    if (req->content_len <= 0 || req->content_len > 4096) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad form");
         return ESP_FAIL;
     }
     std::string body(req->content_len, '\0');
-    int got = httpd_req_recv(req, body.data(), body.size());
-    if (got <= 0) {
-        return ESP_FAIL;
+    int got = 0;
+    while (got < req->content_len) {
+        int n = httpd_req_recv(req, body.data() + got, body.size() - got);
+        if (n <= 0) {
+            return ESP_FAIL;
+        }
+        got += n;
     }
-    body.resize(got);
     std::string ssid = FormValue(body, "ssid");
     std::string pass = FormValue(body, "pass");
     std::string key = FormValue(body, "key");
@@ -163,7 +207,10 @@ esp_err_t SavePost(httpd_req_t* req) {
         httpd_resp_sendstr(req, "A Gemini API key is required.");
         return ESP_OK;
     }
-    SaveSettings(pending);
+    if (!SaveSettings(pending)) {
+        httpd_resp_sendstr(req, "Could not save settings. Try again.");
+        return ESP_OK;
+    }
     portal_saved = true;
     httpd_resp_sendstr(req, "Saved. Grumbletone is rebooting.");
     return ESP_OK;
@@ -177,11 +224,19 @@ esp_err_t RedirectGet(httpd_req_t* req) {
 
 void DnsTask(void*) {
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0) {
+        vTaskDelete(nullptr);
+        return;
+    }
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(53);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(sock);
+        vTaskDelete(nullptr);
+        return;
+    }
     uint8_t buf[512];
     while (true) {
         sockaddr_in from = {};
@@ -226,19 +281,32 @@ bool WifiIsConnected() { return connected; }
 
 bool WifiConnect(const DeviceSettings& settings, int timeout_ms) {
     EnsureNetif();
+    if (wifi_events == nullptr) {
+        return false;
+    }
+    sta_reconnect = true;
+    reconnect_backoff_ms = 1000;
     esp_netif_create_default_wifi_sta();
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &OnWifi, nullptr));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &OnWifi, nullptr));
+    if (esp_wifi_init(&cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "wifi init failed");
+        return false;
+    }
+    if (esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &OnWifi, nullptr) != ESP_OK ||
+        esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &OnWifi, nullptr) != ESP_OK) {
+        ESP_LOGE(TAG, "wifi handler register failed");
+        return false;
+    }
 
     wifi_config_t sta = {};
     strncpy(reinterpret_cast<char*>(sta.sta.ssid), settings.wifi_ssid.c_str(), sizeof(sta.sta.ssid) - 1);
     strncpy(reinterpret_cast<char*>(sta.sta.password), settings.wifi_pass.c_str(),
             sizeof(sta.sta.password) - 1);
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_set_config(WIFI_IF_STA, &sta) != ESP_OK ||
+        esp_wifi_start() != ESP_OK) {
+        ESP_LOGE(TAG, "wifi start failed");
+        return false;
+    }
 
     EventBits_t bits = xEventGroupWaitBits(wifi_events, kGotIpBit, pdFALSE, pdFALSE,
                                            pdMS_TO_TICKS(timeout_ms));
@@ -247,6 +315,10 @@ bool WifiConnect(const DeviceSettings& settings, int timeout_ms) {
 
 void WifiStartSetupPortal(const DeviceSettings& current) {
     EnsureNetif();
+    sta_reconnect = false;
+    if (reconnect_timer) {
+        esp_timer_stop(reconnect_timer);
+    }
     pending = current;
     portal_saved = false;
 
@@ -261,7 +333,10 @@ void WifiStartSetupPortal(const DeviceSettings& current) {
     // Wi-Fi may already be initialized if a previous connect attempt failed.
     esp_err_t init_err = esp_wifi_init(&cfg);
     if (init_err != ESP_OK && init_err != ESP_ERR_INVALID_STATE) {
-        ESP_ERROR_CHECK(init_err);
+        ESP_LOGE(TAG, "wifi init failed: %s", esp_err_to_name(init_err));
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
     }
     esp_wifi_stop();
 
@@ -271,9 +346,13 @@ void WifiStartSetupPortal(const DeviceSettings& current) {
     ap.ap.channel = 1;
     ap.ap.max_connection = 4;
     ap.ap.authmode = WIFI_AUTH_OPEN;
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    if (esp_wifi_set_mode(WIFI_MODE_AP) != ESP_OK || esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK ||
+        esp_wifi_start() != ESP_OK) {
+        ESP_LOGE(TAG, "setup AP failed");
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
     ESP_LOGI(TAG, "setup AP %s", ap_name.c_str());
     DisplayClear(Rgb(12, 8, 6));
     DisplayText(8, 8, "SETUP", Rgb(240, 180, 70), 2);
@@ -286,9 +365,15 @@ void WifiStartSetupPortal(const DeviceSettings& current) {
 
     httpd_config_t http = HTTPD_DEFAULT_CONFIG();
     http.server_port = 80;
+    http.stack_size = 8192;
     http.uri_match_fn = httpd_uri_match_wildcard;
     httpd_handle_t server = nullptr;
-    ESP_ERROR_CHECK(httpd_start(&server, &http));
+    if (httpd_start(&server, &http) != ESP_OK) {
+        ESP_LOGE(TAG, "setup http server failed");
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
     httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = RootGet, .user_ctx = nullptr};
     httpd_uri_t save = {.uri = "/save", .method = HTTP_POST, .handler = SavePost, .user_ctx = nullptr};
     httpd_uri_t any = {.uri = "/*", .method = HTTP_GET, .handler = RedirectGet, .user_ctx = nullptr};
@@ -296,7 +381,7 @@ void WifiStartSetupPortal(const DeviceSettings& current) {
     httpd_register_uri_handler(server, &save);
     httpd_register_uri_handler(server, &any);
 
-    xTaskCreate(DnsTask, "dns", 3072, nullptr, 3, nullptr);
+    xTaskCreate(DnsTask, "dns", 4096, nullptr, 3, nullptr);
 
     while (!portal_saved) {
         vTaskDelay(pdMS_TO_TICKS(200));

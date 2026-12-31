@@ -57,20 +57,21 @@ DeviceSettings LoadSettings() {
     return s;
 }
 
-void SaveSettings(const DeviceSettings& s) {
+bool SaveSettings(const DeviceSettings& s) {
     nvs_handle_t nvs;
     if (nvs_open("grumble", NVS_READWRITE, &nvs) != ESP_OK) {
-        return;
+        return false;
     }
-    nvs_set_str(nvs, "ssid", s.wifi_ssid.c_str());
-    nvs_set_str(nvs, "pass", s.wifi_pass.c_str());
-    nvs_set_str(nvs, "api_key", s.api_key.c_str());
-    nvs_set_str(nvs, "model", s.model.c_str());
-    nvs_set_i32(nvs, "volume", s.volume);
-    nvs_set_u8(nvs, "subs", s.subtitles ? 1 : 0);
-    nvs_set_u8(nvs, "bench", s.bench_mode ? 1 : 0);
-    nvs_commit(nvs);
+    bool ok = nvs_set_str(nvs, "ssid", s.wifi_ssid.c_str()) == ESP_OK &&
+              nvs_set_str(nvs, "pass", s.wifi_pass.c_str()) == ESP_OK &&
+              nvs_set_str(nvs, "api_key", s.api_key.c_str()) == ESP_OK &&
+              nvs_set_str(nvs, "model", s.model.c_str()) == ESP_OK &&
+              nvs_set_i32(nvs, "volume", s.volume) == ESP_OK &&
+              nvs_set_u8(nvs, "subs", s.subtitles ? 1 : 0) == ESP_OK &&
+              nvs_set_u8(nvs, "bench", s.bench_mode ? 1 : 0) == ESP_OK &&
+              nvs_commit(nvs) == ESP_OK;
     nvs_close(nvs);
+    return ok;
 }
 
 bool SettingsReady(const DeviceSettings& s) {

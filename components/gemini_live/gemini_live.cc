@@ -135,6 +135,12 @@ struct Client::Impl {
     QueueHandle_t tool_queue = nullptr;
     TaskHandle_t tool_task = nullptr;
     TaskHandle_t maint_task = nullptr;
+    TaskHandle_t send_task = nullptr;
+    std::mutex send_mu;
+    std::mutex mic_mu;
+    int connect_backoff_ms = 1000;
+    int64_t next_connect_us = 0;
+    std::string setup_error;
 
     char* rx = nullptr;
     size_t rx_len = 0;
@@ -176,10 +182,13 @@ struct Client::Impl {
     }
 
     bool SendRaw(const std::string& text) {
+        std::lock_guard<std::mutex> lock(send_mu);
         if (ws == nullptr || !esp_websocket_client_is_connected(ws)) {
             return false;
         }
-        int sent = esp_websocket_client_send_text(ws, text.c_str(), text.size(), pdMS_TO_TICKS(2000));
+        // 400 ms is long enough for a congested link and short enough that a
+        // stuck send cannot stall the caller for seconds.
+        int sent = esp_websocket_client_send_text(ws, text.c_str(), text.size(), pdMS_TO_TICKS(400));
         if (sent < 0) {
             ESP_LOGW(TAG, "websocket send failed");
             return false;
@@ -265,6 +274,9 @@ struct Client::Impl {
             cJSON* d = cJSON_CreateObject();
             cJSON_AddStringToObject(d, "name", tool.name.c_str());
             cJSON_AddStringToObject(d, "description", tool.description.c_str());
+            // gemini-live-1 defaults function calls to NON_BLOCKING. BLOCKING
+            // makes the model wait for the card or note result before speaking.
+            cJSON_AddStringToObject(d, "behavior", "BLOCKING");
             if (!tool.parameters_json.empty()) {
                 cJSON* params = cJSON_Parse(tool.parameters_json.c_str());
                 if (params) {
@@ -446,8 +458,14 @@ struct Client::Impl {
             HandleToolCall(tool_call);
         }
         if (const cJSON* update = cJSON_GetObjectItem(root, "sessionResumptionUpdate")) {
+            // Current reference names the handle newHandle. Older notes also
+            // mention token. Accept either so a rename cannot strand resume.
             const cJSON* handle = cJSON_GetObjectItem(update, "newHandle");
-            if (cJSON_IsTrue(cJSON_GetObjectItem(update, "resumable")) && cJSON_IsString(handle)) {
+            if (!cJSON_IsString(handle)) {
+                handle = cJSON_GetObjectItem(update, "token");
+            }
+            if (cJSON_IsTrue(cJSON_GetObjectItem(update, "resumable")) && cJSON_IsString(handle) &&
+                handle->valuestring[0] != '\0') {
                 resume_handle = handle->valuestring;
                 resume_handle_us = esp_timer_get_time();
                 resume_persona_hash = setup_persona_hash;
@@ -458,10 +476,18 @@ struct Client::Impl {
             go_away.store(true);
         }
         if (const cJSON* err = cJSON_GetObjectItem(root, "error")) {
-            char* printed = cJSON_PrintUnformatted(err);
-            ESP_LOGE(TAG, "server error: %s", printed ? printed : "?");
-            if (printed) {
-                cJSON_free(printed);
+            const cJSON* message = cJSON_GetObjectItem(err, "message");
+            if (cJSON_IsString(message) && message->valuestring[0] != '\0') {
+                setup_error = message->valuestring;
+                if (setup_error.size() > 72) {
+                    setup_error.resize(72);
+                }
+            } else {
+                setup_error = "Gemini rejected the session";
+            }
+            ESP_LOGE(TAG, "server error: %s", setup_error.c_str());
+            if (!setup_done.load()) {
+                xEventGroupSetBits(events, kSetupFailBit);
             }
         }
         cJSON_Delete(root);
@@ -469,7 +495,7 @@ struct Client::Impl {
 
     void OnWsEvent(esp_websocket_event_id_t event, esp_websocket_event_data_t* data) {
         if (event == WEBSOCKET_EVENT_DATA && data) {
-            if (data->op_code == 0x08) {
+            if (rx == nullptr || data->op_code == 0x08) {
                 return;
             }
             if (data->payload_offset == 0 && data->op_code != 0x00) {
@@ -496,11 +522,19 @@ struct Client::Impl {
                 rx_len = 0;
             }
         } else if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_ERROR) {
+            bool was_open = owner->session_open_.load();
             setup_done.store(false);
             owner->session_open_.store(false);
             xEventGroupSetBits(events, kSetupFailBit);
-            if (!closing.load() && owner->state_.load() != State::kError) {
+            // A close during connect is reported by OpenSocket with a specific
+            // hint. Only an established session gets the link-lost face.
+            if (!closing.load() && was_open && owner->state_.load() != State::kError) {
                 ESP_LOGW(TAG, "socket closed");
+                owner->last_error_ = "Gemini link lost. Tap to retry";
+                SetState(State::kError);
+                if (callbacks.on_error) {
+                    callbacks.on_error(owner->last_error_);
+                }
             }
         }
     }
@@ -517,6 +551,7 @@ struct Client::Impl {
     }
 
     void DestroySocketLocked() {
+        std::lock_guard<std::mutex> lock(send_mu);
         if (ws) {
             esp_websocket_client_stop(ws);
             esp_websocket_client_destroy(ws);
@@ -543,18 +578,31 @@ struct Client::Impl {
         if (owner->session_open_.load() && setup_done.load()) {
             return true;
         }
+        int64_t now_us = esp_timer_get_time();
+        if (now_us < next_connect_us) {
+            Fail("Gemini busy. Wait, then tap");
+            return false;
+        }
         DestroySocketLocked();
         closing.store(false);
         setup_done.store(false);
         drop_audio.store(false);
         talking.store(false);
-        uplink.clear();
+        {
+            std::lock_guard<std::mutex> lock(mic_mu);
+            uplink.clear();
+        }
         rx_len = 0;
+        setup_error.clear();
         xEventGroupClearBits(events, kSetupDoneBit | kSetupFailBit);
         SetState(State::kConnecting);
 
         if (config.api_key.empty()) {
             Fail("Gemini API key is missing");
+            return false;
+        }
+        if (rx == nullptr) {
+            Fail("No memory for Gemini receive buffer");
             return false;
         }
 
@@ -564,7 +612,7 @@ struct Client::Impl {
         esp_websocket_client_config_t ws_cfg = {};
         ws_cfg.uri = uri.c_str();
         ws_cfg.buffer_size = 8192;
-        ws_cfg.task_stack = 8192;
+        ws_cfg.task_stack = 12288;
         ws_cfg.network_timeout_ms = 10000;
         ws_cfg.reconnect_timeout_ms = 10000;
         ws_cfg.disable_auto_reconnect = true;
@@ -614,6 +662,7 @@ struct Client::Impl {
                 retry_fresh_ = true;
                 return false;
             }
+            NoteConnectFailure();
             Fail("could not reach Gemini Live");
             return false;
         }
@@ -635,11 +684,15 @@ struct Client::Impl {
                 return false;
             }
             if (!retry_fresh_) {
-                Fail("Gemini rejected the session (key, model, or quota)");
+                NoteConnectFailure();
+                Fail(setup_error.empty() ? "Gemini rejected the session (key, model, or quota)"
+                                         : setup_error);
             }
             return false;
         }
 
+        connect_backoff_ms = 1000;
+        next_connect_us = 0;
         last_activity_us = esp_timer_get_time();
         if (config.input_mode == InputMode::kOpenMic && mic_forward.load()) {
             SetState(State::kListening);
@@ -647,31 +700,30 @@ struct Client::Impl {
             SetState(State::kIdle);
         }
 
-        if (!pending_context_send.empty()) {
-            // Context is already in the system instruction. A short silent note
-            // keeps a brand-new session from sitting with no client message,
-            // without asking the model to greet again on every resume.
-            if (!resuming) {
-                cJSON* root = cJSON_CreateObject();
-                cJSON* input = cJSON_AddObjectToObject(root, "realtimeInput");
-                std::string note =
-                    "Session context follows. Do not read it aloud. Stay quiet until spoken to.\n" +
-                    pending_context_send;
-                cJSON_AddStringToObject(input, "text", note.c_str());
-                SendRaw(JsonEscapeFree(root));
-            }
-            pending_context_send.clear();
-        }
+        // Ledger text is already in the system instruction. Do not also send it
+        // as realtimeInput text: that is a user turn and the model will speak.
+        pending_context_send.clear();
         return true;
     }
 
-    void FlushUplink() {
-        if (uplink.empty()) {
-            return;
+    void NoteConnectFailure() {
+        next_connect_us = esp_timer_get_time() + static_cast<int64_t>(connect_backoff_ms) * 1000;
+        if (connect_backoff_ms < 8000) {
+            connect_backoff_ms *= 2;
         }
-        std::string b64 = Base64Encode(reinterpret_cast<const uint8_t*>(uplink.data()),
-                                       uplink.size() * sizeof(int16_t));
-        uplink.clear();
+    }
+
+    void FlushUplink() {
+        std::vector<int16_t> chunk;
+        {
+            std::lock_guard<std::mutex> lock(mic_mu);
+            if (uplink.empty()) {
+                return;
+            }
+            chunk.swap(uplink);
+        }
+        std::string b64 = Base64Encode(reinterpret_cast<const uint8_t*>(chunk.data()),
+                                       chunk.size() * sizeof(int16_t));
         if (b64.empty()) {
             return;
         }
@@ -681,6 +733,24 @@ struct Client::Impl {
         msg += b64;
         msg += "\"}}}";
         SendRaw(msg);
+    }
+
+    static void SendTask(void* arg) {
+        auto* self = static_cast<Impl*>(arg);
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            if (!self->owner->session_open_.load() || !self->setup_done.load()) {
+                continue;
+            }
+            bool ready = false;
+            {
+                std::lock_guard<std::mutex> lock(self->mic_mu);
+                ready = self->uplink.size() >= kUplinkBatchSamples;
+            }
+            if (ready) {
+                self->FlushUplink();
+            }
+        }
     }
 
     static void ToolTask(void* arg) {
@@ -768,8 +838,9 @@ Client::Client() {
         impl_->rx = static_cast<char*>(malloc(kRxCap + 1));
     }
     impl_->tool_queue = xQueueCreate(8, sizeof(Impl::ToolJob*));
-    xTaskCreate(&Impl::ToolTask, "gl_tool", 6144, impl_, 5, &impl_->tool_task);
-    xTaskCreate(&Impl::MaintTask, "gl_maint", 6144, impl_, 4, &impl_->maint_task);
+    xTaskCreate(&Impl::ToolTask, "gl_tool", 8192, impl_, 5, &impl_->tool_task);
+    xTaskCreate(&Impl::MaintTask, "gl_maint", 12288, impl_, 4, &impl_->maint_task);
+    xTaskCreate(&Impl::SendTask, "gl_send", 8192, impl_, 5, &impl_->send_task);
 }
 
 Client::~Client() {
@@ -904,10 +975,18 @@ void Client::PushMic(const int16_t* samples, size_t count) {
     if (!forward) {
         return;
     }
-    impl_->uplink.insert(impl_->uplink.end(), samples, samples + count);
-    if (impl_->uplink.size() >= kUplinkBatchSamples) {
-        impl_->FlushUplink();
+    // Queue only. The send task owns TLS so the audio task never blocks on Wi-Fi.
+    std::lock_guard<std::mutex> lock(impl_->mic_mu);
+    constexpr size_t kMaxQueued = 16000 * 400 / 1000;
+    if (impl_->uplink.size() + count > kMaxQueued) {
+        size_t drop = impl_->uplink.size() + count - kMaxQueued;
+        if (drop >= impl_->uplink.size()) {
+            impl_->uplink.clear();
+        } else {
+            impl_->uplink.erase(impl_->uplink.begin(), impl_->uplink.begin() + drop);
+        }
     }
+    impl_->uplink.insert(impl_->uplink.end(), samples, samples + count);
 }
 
 void Client::SetMicForwarding(bool enabled) {

@@ -14,5 +14,5 @@ struct DeviceSettings {
 };
 
 DeviceSettings LoadSettings();
-void SaveSettings(const DeviceSettings& settings);
+bool SaveSettings(const DeviceSettings& settings);
 bool SettingsReady(const DeviceSettings& settings);

@@ -11,6 +11,9 @@
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
 #include <cstring>
 
 #define TAG "display"
@@ -19,13 +22,31 @@ namespace {
 esp_lcd_panel_handle_t panel = nullptr;
 uint16_t* fb = nullptr;
 uint16_t* tx = nullptr;
+SemaphoreHandle_t draw_mu = nullptr;
+
+void Lock() {
+    if (draw_mu) {
+        xSemaphoreTakeRecursive(draw_mu, portMAX_DELAY);
+    }
+}
+
+void Unlock() {
+    if (draw_mu) {
+        xSemaphoreGiveRecursive(draw_mu);
+    }
+}
 }  // namespace
 
 uint16_t Rgb(uint8_t r, uint8_t g, uint8_t b) {
     return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
-void DisplayInit() {
+bool DisplayReady() { return panel != nullptr && fb != nullptr && tx != nullptr; }
+
+bool DisplayInit() {
+    if (draw_mu == nullptr) {
+        draw_mu = xSemaphoreCreateRecursiveMutex();
+    }
     spi_bus_config_t buscfg = {};
     buscfg.mosi_io_num = DISPLAY_SPI_MOSI_PIN;
     buscfg.miso_io_num = GPIO_NUM_NC;
@@ -33,7 +54,10 @@ void DisplayInit() {
     buscfg.quadwp_io_num = GPIO_NUM_NC;
     buscfg.quadhd_io_num = GPIO_NUM_NC;
     buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO));
+    if (spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO) != ESP_OK) {
+        ESP_LOGE(TAG, "SPI bus init failed");
+        return false;
+    }
 
     esp_lcd_panel_io_handle_t io = nullptr;
     esp_lcd_panel_io_spi_config_t io_config = {};
@@ -44,19 +68,25 @@ void DisplayInit() {
     io_config.trans_queue_depth = 10;
     io_config.lcd_cmd_bits = 8;
     io_config.lcd_param_bits = 8;
-    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &io));
+    if (esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &io) != ESP_OK) {
+        ESP_LOGE(TAG, "panel IO init failed");
+        return false;
+    }
 
     esp_lcd_panel_dev_config_t panel_config = {};
     panel_config.reset_gpio_num = DISPLAY_SPI_RESET_PIN;
     panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR;
     panel_config.bits_per_pixel = 16;
-    ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io, &panel_config, &panel));
-    ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
-    ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-    ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR));
-    ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY));
-    ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
-    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
+    if (esp_lcd_new_panel_st7789(io, &panel_config, &panel) != ESP_OK ||
+        esp_lcd_panel_reset(panel) != ESP_OK || esp_lcd_panel_init(panel) != ESP_OK ||
+        esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR) != ESP_OK ||
+        esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY) != ESP_OK ||
+        esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y) != ESP_OK ||
+        esp_lcd_panel_disp_on_off(panel, true) != ESP_OK) {
+        ESP_LOGE(TAG, "ST7789 init failed");
+        panel = nullptr;
+        return false;
+    }
 
     fb = static_cast<uint16_t*>(
         heap_caps_malloc(DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
@@ -64,7 +94,8 @@ void DisplayInit() {
         heap_caps_malloc(DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t), MALLOC_CAP_DMA));
     if (fb == nullptr || tx == nullptr) {
         ESP_LOGE(TAG, "framebuffer alloc failed");
-        abort();
+        panel = nullptr;
+        return false;
     }
     DisplayClear(0);
     DisplayFlush();
@@ -75,7 +106,9 @@ void DisplayInit() {
     timer.timer_num = LEDC_TIMER_0;
     timer.freq_hz = 5000;
     timer.clk_cfg = LEDC_AUTO_CLK;
-    ESP_ERROR_CHECK(ledc_timer_config(&timer));
+    if (ledc_timer_config(&timer) != ESP_OK) {
+        ESP_LOGW(TAG, "backlight timer failed");
+    }
     ledc_channel_config_t ch = {};
     ch.gpio_num = DISPLAY_BACKLIGHT_PIN;
     ch.speed_mode = LEDC_LOW_SPEED_MODE;
@@ -83,9 +116,12 @@ void DisplayInit() {
     ch.timer_sel = LEDC_TIMER_0;
     ch.duty = 0;
     ch.hpoint = 0;
-    ESP_ERROR_CHECK(ledc_channel_config(&ch));
+    if (ledc_channel_config(&ch) != ESP_OK) {
+        ESP_LOGW(TAG, "backlight channel failed");
+    }
     DisplaySetBacklight(80);
     ESP_LOGI(TAG, "ST7789 ready");
+    return true;
 }
 
 void DisplaySetBacklight(int percent) {
@@ -103,7 +139,9 @@ void DisplaySetBacklight(int percent) {
 uint16_t* DisplayFramebuffer() { return fb; }
 
 void DisplayFlush() {
+    Lock();
     if (panel == nullptr || fb == nullptr || tx == nullptr) {
+        Unlock();
         return;
     }
     // SPI panels want the high byte first.
@@ -112,27 +150,42 @@ void DisplayFlush() {
         tx[i] = static_cast<uint16_t>((c << 8) | (c >> 8));
     }
     esp_lcd_panel_draw_bitmap(panel, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, tx);
+    Unlock();
 }
 
 void DisplayClear(uint16_t color) {
+    Lock();
+    if (fb == nullptr) {
+        Unlock();
+        return;
+    }
     for (int i = 0; i < DISPLAY_WIDTH * DISPLAY_HEIGHT; ++i) {
         fb[i] = color;
     }
+    Unlock();
 }
 
 void DisplayPixel(int x, int y, uint16_t color) {
     if ((unsigned)x >= DISPLAY_WIDTH || (unsigned)y >= DISPLAY_HEIGHT) {
         return;
     }
-    fb[y * DISPLAY_WIDTH + x] = color;
+    Lock();
+    if (fb) {
+        fb[y * DISPLAY_WIDTH + x] = color;
+    }
+    Unlock();
 }
 
 void DisplayFillRect(int x, int y, int w, int h, uint16_t color) {
+    Lock();
     for (int yy = y; yy < y + h; ++yy) {
         for (int xx = x; xx < x + w; ++xx) {
-            DisplayPixel(xx, yy, color);
+            if ((unsigned)xx < DISPLAY_WIDTH && (unsigned)yy < DISPLAY_HEIGHT && fb) {
+                fb[yy * DISPLAY_WIDTH + xx] = color;
+            }
         }
     }
+    Unlock();
 }
 
 int DisplayTextWidth(const char* text, int scale) {
@@ -146,6 +199,7 @@ void DisplayText(int x, int y, const char* text, uint16_t color, int scale) {
     if (text == nullptr) {
         return;
     }
+    Lock();
     int cx = x;
     for (const char* p = text; *p; ++p) {
         const uint8_t* g = FontGlyph(*p);
@@ -159,4 +213,5 @@ void DisplayText(int x, int y, const char* text, uint16_t color, int scale) {
         }
         cx += 6 * scale;
     }
+    Unlock();
 }
