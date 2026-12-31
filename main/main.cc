@@ -625,7 +625,8 @@ std::string PersonaPrompt(const CharacterCard& character) {
             "Leave the top 12 pixels clear when you set a title, and keep labels above "
             "the bottom ticker. Prefer symbols and thick wires over tiny detail. "
             "A voltage divider, a header pinout, a wiring sketch, or a simple waveform "
-            "should stay sparse and readable at 128 pixels. Call set_emotion when your mood changes. When the owner says jot that down "
+            "should stay sparse and readable at 128 pixels. Use Google Search when a "
+            "fact may have changed or needs a current source. Call set_emotion when your mood changes. When the owner says jot that down "
             "or remember that, call save_note. When they name a project, call load_topic. "
             "Do not mention being an AI unless asked directly. No games, no roleplay campaigns.";
     }

@@ -11,6 +11,7 @@ This tree is a focused firmware rather than a full xiaozhi fork. Current xiaozhi
 - Push-to-talk Gemini Live audio: 16 kHz PCM up, 24 kHz PCM down.
 - Default model `gemini-live-1`, editable on the setup page.
 - Session resumption, context-window compression, and reconnect after `goAway`.
+- Gemini Live extras enabled for `gemini-live-1`: Google Search beside the function tools, input and output transcription, and proactive audio. Code execution and affective dialog are not supported on this Live model, so they stay off.
 - Barge-in: tap the right button while it is talking to interrupt and listen.
 - Procedural radio face with moods, plus `set_emotion`. The dial shows battery percent from the GPIO2 sense pin. Tubes dim below about 30%, and the radio grumbles once when low and again when critical.
 - Info cards, including resistor color bands, sketch diagrams, and an optional subtitle ticker.

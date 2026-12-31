@@ -295,6 +295,25 @@ struct Client::Impl {
             }
         }
         cJSON_AddItemToArray(tools_arr, fn_tool);
+        // Official Live tools docs for gemini-live-1 list Google Search as
+        // supported and show it beside function declarations. Code execution
+        // is not supported on the current Live models.
+        cJSON* search_tool = cJSON_CreateObject();
+        cJSON_AddObjectToObject(search_tool, "googleSearch");
+        cJSON_AddItemToArray(tools_arr, search_tool);
+
+        // Proactive audio is permanently on for gemini-live-1. Sending false
+        // is rejected. Affective dialog is not supported on this model.
+        std::string model_id = config.model;
+        if (model_id.rfind("models/", 0) == 0) {
+            model_id = model_id.substr(7);
+        }
+        if (model_id == "gemini-live-1" || model_id == "gemini-4-live" ||
+            model_id == "gemini-3.8-live" || model_id == "gemini-2.5-flash-native-audio-preview" ||
+            model_id.find("flash-live") != std::string::npos) {
+            cJSON* proactivity = cJSON_AddObjectToObject(setup, "proactivity");
+            cJSON_AddBoolToObject(proactivity, "proactiveAudio", true);
+        }
 
         std::string out = JsonEscapeFree(root);
         ESP_LOGI(TAG, "setup %u bytes, model %s, resume %s", (unsigned)out.size(),
