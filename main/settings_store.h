@@ -23,3 +23,5 @@ struct DeviceSettings {
 DeviceSettings LoadSettings();
 bool SaveSettings(const DeviceSettings& settings);
 bool SettingsReady(const DeviceSettings& settings);
+// First 4 and last 4 characters plus length. Short values stay fully masked.
+std::string MaskSecret(const std::string& value);

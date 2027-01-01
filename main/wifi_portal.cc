@@ -2,15 +2,20 @@
 
 #include "display.h"
 
+#include <esp_crt_bundle.h>
 #include <esp_event.h>
+#include <esp_http_client.h>
 #include <esp_http_server.h>
 #include <esp_log.h>
 #include <esp_mac.h>
 #include <esp_netif.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <lwip/sockets.h>
 
 #include <unistd.h>
@@ -47,6 +52,11 @@ DeviceSettings pending;
 bool portal_saved = false;
 httpd_handle_t http_server = nullptr;
 bool dns_started = false;
+bool status_task_started = false;
+bool scan_task_started = false;
+volatile bool scan_request = false;
+volatile bool scan_busy = false;
+SemaphoreHandle_t scan_lock = nullptr;
 
 struct ScanHit {
     std::string ssid;
@@ -207,6 +217,21 @@ void OnWifi(void*, esp_event_base_t base, int32_t id, void* data) {
         connected = false;
         SetStatus("lost address");
         ESP_LOGW(TAG, "lost IP");
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
+        auto* event = static_cast<wifi_event_ap_staconnected_t*>(data);
+        if (event) {
+            ESP_LOGI(TAG, "AP client joined " MACSTR " aid=%u", MAC2STR(event->mac), event->aid);
+        }
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STADISCONNECTED) {
+        auto* event = static_cast<wifi_event_ap_stadisconnected_t*>(data);
+        if (event) {
+            ESP_LOGW(TAG, "AP client left " MACSTR " reason=%u", MAC2STR(event->mac), event->reason);
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_ASSIGNED_IP_TO_CLIENT) {
+        auto* event = static_cast<ip_event_assigned_ip_to_client_t*>(data);
+        if (event) {
+            ESP_LOGI(TAG, "DHCP lease " IPSTR " to " MACSTR, IP2STR(&event->ip), MAC2STR(event->mac));
+        }
     }
 }
 
@@ -252,17 +277,34 @@ bool EnsureWifi() {
     if (!handlers_ready) {
         if (esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &OnWifi, nullptr) != ESP_OK ||
             esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &OnWifi, nullptr) != ESP_OK ||
-            esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, &OnWifi, nullptr) != ESP_OK) {
+            esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, &OnWifi, nullptr) != ESP_OK ||
+            esp_event_handler_register(IP_EVENT, IP_EVENT_ASSIGNED_IP_TO_CLIENT, &OnWifi, nullptr) !=
+                ESP_OK) {
             ESP_LOGE(TAG, "wifi handler register failed");
             return false;
         }
         handlers_ready = true;
+    }
+    if (scan_lock == nullptr) {
+        scan_lock = xSemaphoreCreateMutex();
     }
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
     ApplyRadioTweaks();
     wifi_ready = true;
     ESP_LOGI(TAG, "wifi stack ready");
     return wifi_events != nullptr;
+}
+
+std::string StripSecret(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
 }
 
 std::string Trim(const std::string& in) {
@@ -352,11 +394,15 @@ std::string QueryValue(httpd_req_t* req, const char* key) {
 }
 
 void RunScan() {
-    scan_hits.clear();
     wifi_scan_config_t scan = {};
     scan.show_hidden = false;
     scan.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-    ESP_LOGI(TAG, "scan start");
+    // Short dwell so a refresh while the setup AP is up does not drop phones.
+    scan.scan_time.active.min = 20;
+    scan.scan_time.active.max = 40;
+    scan.scan_time.passive = 40;
+    scan.home_chan_dwell_time = 40;
+    ESP_LOGI(TAG, "scan start, dwell 20-40 ms");
     esp_err_t err = esp_wifi_scan_start(&scan, true);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "scan failed: %s", esp_err_to_name(err));
@@ -368,56 +414,153 @@ void RunScan() {
         count = 24;
     }
     std::vector<wifi_ap_record_t> records(count);
-    if (count == 0 || esp_wifi_scan_get_ap_records(&count, records.data()) != ESP_OK) {
-        ESP_LOGI(TAG, "scan found 0");
-        return;
-    }
-    for (uint16_t i = 0; i < count; ++i) {
-        if (records[i].primary < 1 || records[i].primary > 11) {
-            continue;
-        }
-        std::string ssid(reinterpret_cast<char*>(records[i].ssid));
-        if (ssid.empty()) {
-            continue;
-        }
-        bool replaced = false;
-        for (auto& hit : scan_hits) {
-            if (hit.ssid == ssid) {
-                if (records[i].rssi > hit.rssi) {
-                    hit.rssi = records[i].rssi;
-                    hit.channel = records[i].primary;
-                }
-                replaced = true;
-                break;
+    std::vector<ScanHit> found;
+    if (count > 0 && esp_wifi_scan_get_ap_records(&count, records.data()) == ESP_OK) {
+        for (uint16_t i = 0; i < count; ++i) {
+            if (records[i].primary < 1 || records[i].primary > 11) {
+                continue;
             }
+            std::string ssid(reinterpret_cast<char*>(records[i].ssid));
+            if (ssid.empty()) {
+                continue;
+            }
+            bool replaced = false;
+            for (auto& hit : found) {
+                if (hit.ssid == ssid) {
+                    if (records[i].rssi > hit.rssi) {
+                        hit.rssi = records[i].rssi;
+                        hit.channel = records[i].primary;
+                    }
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                found.push_back({ssid, records[i].rssi, records[i].primary});
+            }
+            ESP_LOGI(TAG, "scan ssid='%s' rssi=%d ch=%d auth=%d", ssid.c_str(), records[i].rssi,
+                     records[i].primary, records[i].authmode);
         }
-        if (!replaced) {
-            scan_hits.push_back({ssid, records[i].rssi, records[i].primary});
-        }
-        ESP_LOGI(TAG, "scan ssid='%s' rssi=%d ch=%d auth=%d", ssid.c_str(), records[i].rssi,
-                 records[i].primary, records[i].authmode);
     }
-    std::sort(scan_hits.begin(), scan_hits.end(),
+    std::sort(found.begin(), found.end(),
               [](const ScanHit& a, const ScanHit& b) { return a.rssi > b.rssi; });
+    if (scan_lock) {
+        xSemaphoreTake(scan_lock, portMAX_DELAY);
+    }
+    scan_hits = std::move(found);
+    if (scan_lock) {
+        xSemaphoreGive(scan_lock);
+    }
     ESP_LOGI(TAG, "scan kept %u networks", static_cast<unsigned>(scan_hits.size()));
 }
 
+void ScanTask(void*) {
+    while (true) {
+        if (scan_request) {
+            scan_request = false;
+            scan_busy = true;
+            RunScan();
+            scan_busy = false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+void EnsureScanTask() {
+    if (!scan_task_started) {
+        xTaskCreate(ScanTask, "wifi_scan", 8192, nullptr, 3, nullptr);
+        scan_task_started = true;
+    }
+}
+
+void WaitForScan(int timeout_ms) {
+    int waited = 0;
+    while ((scan_request || scan_busy) && waited < timeout_ms) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        waited += 50;
+    }
+    ESP_LOGI(TAG, "scan wait %s after %d ms", (scan_request || scan_busy) ? "timed out" : "done", waited);
+}
+
+void EnsureApNetwork() {
+    if (ap_netif == nullptr) {
+        ESP_LOGE(TAG, "AP netif missing");
+        return;
+    }
+    for (int i = 0; i < 40 && !esp_netif_is_netif_up(ap_netif); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    ESP_LOGI(TAG, "AP netif %s", esp_netif_is_netif_up(ap_netif) ? "up" : "down");
+
+    esp_netif_ip_info_t info = {};
+    esp_netif_get_ip_info(ap_netif, &info);
+    const uint32_t want = ESP_IP4TOADDR(192, 168, 4, 1);
+    if (info.ip.addr != want) {
+        ESP_LOGW(TAG, "AP address was " IPSTR ", setting 192.168.4.1", IP2STR(&info.ip));
+        esp_netif_dhcps_stop(ap_netif);
+        info.ip.addr = want;
+        info.gw.addr = want;
+        info.netmask.addr = ESP_IP4TOADDR(255, 255, 255, 0);
+        esp_err_t set_err = esp_netif_set_ip_info(ap_netif, &info);
+        ESP_LOGI(TAG, "AP address set %s", esp_err_to_name(set_err));
+    }
+
+    esp_netif_dhcp_status_t dhcp = ESP_NETIF_DHCP_INIT;
+    if (esp_netif_dhcps_get_status(ap_netif, &dhcp) == ESP_OK && dhcp != ESP_NETIF_DHCP_STARTED) {
+        esp_err_t dhcp_err = esp_netif_dhcps_start(ap_netif);
+        ESP_LOGI(TAG, "DHCP start %s", esp_err_to_name(dhcp_err));
+        esp_netif_dhcps_get_status(ap_netif, &dhcp);
+    }
+    esp_netif_get_ip_info(ap_netif, &info);
+    ESP_LOGI(TAG, "setup AP %s address " IPSTR " gw " IPSTR " dhcp %d", ap_name.c_str(), IP2STR(&info.ip),
+             IP2STR(&info.gw), static_cast<int>(dhcp));
+}
+
+std::vector<ScanHit> CachedScan() {
+    std::vector<ScanHit> copy;
+    if (scan_lock) {
+        xSemaphoreTake(scan_lock, portMAX_DELAY);
+    }
+    copy = scan_hits;
+    if (scan_lock) {
+        xSemaphoreGive(scan_lock);
+    }
+    return copy;
+}
+
+void LogRequest(httpd_req_t* req) {
+    ESP_LOGI(TAG, "http %s %s", req->method == HTTP_GET ? "GET" : "POST", req->uri);
+}
+
 esp_err_t RootGet(httpd_req_t* req) {
+    LogRequest(req);
     std::string pick = Trim(QueryValue(req, "pick"));
     if (!pick.empty() && pick.size() <= kMaxSsid) {
         pending.wifi_ssid = pick;
     }
-    if (QueryValue(req, "scan") == "1" || scan_hits.empty()) {
-        RunScan();
+    if (QueryValue(req, "scan") == "1") {
+        scan_request = true;
     }
+    bool scanning = scan_busy || scan_request;
+    std::vector<ScanHit> hits = CachedScan();
 
     std::string page =
-        "<!doctype html><html><head><meta name=viewport content='width=device-width'>"
+        "<!doctype html><html><head><meta name=viewport content='width=device-width'>";
+    if (scanning) {
+        page += "<meta http-equiv=refresh content='2'>";
+    }
+    page +=
         "<title>Grumbletone setup</title>"
-        "<style>body{font-family:sans-serif;background:#1a120c;color:#f0d2a0;margin:24px}"
-        "input,button,select{font-size:16px;width:100%;margin:6px 0;padding:8px;box-sizing:border-box}"
+        "<style>body{font-family:sans-serif;background:#1a120c;color:#f0d2a0;margin:16px}"
+        "input,button,select,textarea{font-size:16px;width:100%;margin:6px 0;padding:8px;box-sizing:border-box}"
+        "textarea,.secret{font-family:monospace;font-size:14px;word-break:break-all}"
         "button{background:#c45a12;color:#fff;border:0}"
-        "a{color:#9ddea0} .status{padding:8px;background:#2a1c12;margin:8px 0}</style></head><body>"
+        "a{color:#9ddea0} .status,.mask{padding:8px;background:#2a1c12;margin:8px 0}"
+        ".mask{font-family:monospace;font-size:14px}</style>"
+        "<script>function tog(id){var e=document.getElementById(id);"
+        "var h=e.getAttribute('data-hide')=='1';e.setAttribute('data-hide',h?'0':'1');"
+        "if(e.type==='password'||e.type==='text'){e.type=h?'text':'password';}"
+        "else{e.style.webkitTextSecurity=h?'none':'disc';}}</script></head><body>"
         "<h1>Grumbletone</h1>"
         "<div class=status>Status: " +
         HtmlEscape(status_text) +
@@ -425,7 +568,7 @@ esp_err_t RootGet(httpd_req_t* req) {
         "<p>Pick a 2.4 GHz network, or type the name. Then enter the Wi-Fi password and a Gemini API key. "
         "The key stays in this device's flash.</p>"
         "<p><a href='/?scan=1'>Scan again</a></p><ul>";
-    for (const auto& hit : scan_hits) {
+    for (const auto& hit : hits) {
         char rssi[16];
         snprintf(rssi, sizeof(rssi), "%d", hit.rssi);
         page += "<li><a href='/?pick=";
@@ -445,23 +588,38 @@ esp_err_t RootGet(httpd_req_t* req) {
         page += enc + "'>" + HtmlEscape(hit.ssid) + "</a> " + rssi + " dBm, ch " +
                 std::to_string(hit.channel) + "</li>";
     }
-    if (scan_hits.empty()) {
-        page += "<li>No 2.4 GHz networks found. Type the name below.</li>";
+    if (hits.empty()) {
+        page += scanning ? "<li>Scanning. The list refreshes by itself, or type the name below.</li>"
+                         : "<li>No 2.4 GHz networks found. Type the name below.</li>";
+    } else if (scanning) {
+        page += "<li>Refreshing the list.</li>";
     }
     page +=
-        "</ul><form method=POST action=/save>"
-        "<label>Wi-Fi name</label><input name=ssid maxlength=32 value=\"" +
+        "</ul><div class=mask>Saved Wi-Fi password: " +
+        HtmlEscape(MaskSecret(pending.wifi_pass)) +
+        "<br>Saved Gemini key: " + HtmlEscape(MaskSecret(pending.api_key)) +
+        "<br>Saved Drive client id: " + HtmlEscape(MaskSecret(pending.drive_client_id)) +
+        "<br>Saved Drive secret: " + HtmlEscape(MaskSecret(pending.drive_client_secret)) +
+        "</div><form method=POST action=/save>"
+        "<label>Wi-Fi name</label><input name=ssid maxlength=32 autocomplete=off autocapitalize=off "
+        "spellcheck=false value=\"" +
         HtmlEscape(pending.wifi_ssid) +
         "\">"
-        "<label>Wi-Fi password</label><input name=pass type=password maxlength=63>"
-        "<label>Gemini API key</label><input name=key type=password autocomplete=off>"
-        "<label>Live model id</label><input name=model value=\"" +
+        "<label>Wi-Fi password</label><input id=pass class=secret name=pass type=password maxlength=63 "
+        "autocomplete=off autocapitalize=off spellcheck=false>"
+        "<button type=button onclick=\"tog('pass')\">Show/Hide password</button>"
+        "<label>Gemini API key</label><textarea id=key name=key rows=3 autocomplete=off autocapitalize=off "
+        "spellcheck=false data-hide=0></textarea>"
+        "<button type=button onclick=\"tog('key')\">Show/Hide key</button>"
+        "<label>Live model id</label><input name=model autocomplete=off autocapitalize=off spellcheck=false value=\"" +
         HtmlEscape(pending.model.empty() ? "gemini-live-1" : pending.model) +
         "\">"
-        "<label>Drive OAuth client id</label><input name=drvid value=\"" +
-        HtmlEscape(pending.drive_client_id) +
-        "\">"
-        "<label>Drive OAuth client secret</label><input name=drvsecret type=password autocomplete=off>"
+        "<label>Drive OAuth client id</label><textarea id=drvid name=drvid rows=2 autocomplete=off "
+        "autocapitalize=off spellcheck=false data-hide=0></textarea>"
+        "<button type=button onclick=\"tog('drvid')\">Show/Hide client id</button>"
+        "<label>Drive OAuth client secret</label><textarea id=drvsecret name=drvsecret rows=2 autocomplete=off "
+        "autocapitalize=off spellcheck=false data-hide=0></textarea>"
+        "<button type=button onclick=\"tog('drvsecret')\">Show/Hide client secret</button>"
         "<label>Quiet hours start (0-23, America/New_York)</label><input name=qstart value=\"" +
         std::to_string(pending.quiet_start) +
         "\">"
@@ -470,8 +628,10 @@ esp_err_t RootGet(httpd_req_t* req) {
         "\">"
         "<label>Firmware update URL (https)</label><input name=ota value=\"" +
         HtmlEscape(pending.ota_url) + "\">"
-        "<button type=submit>Save and reboot</button></form>"
-        "<p>Leave the key or the Drive secret blank to keep the value already stored. "
+        "<button type=submit>Save</button></form>"
+        "<form method=POST action=/test><button type=submit>Test Gemini key</button></form>"
+        "<p>Leave a field blank to keep the value already stored. "
+        "Test uses the saved key and needs Wi-Fi. The phone may need to rejoin if the channel changes. "
         "The Drive client must be a TVs and Limited Input devices client, with only the drive.file scope.</p>"
         "</body></html>";
     httpd_resp_set_type(req, "text/html");
@@ -479,6 +639,7 @@ esp_err_t RootGet(httpd_req_t* req) {
 }
 
 esp_err_t SavePost(httpd_req_t* req) {
+    LogRequest(req);
     if (req->content_len <= 0 || req->content_len > 8192) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad form");
         return ESP_FAIL;
@@ -493,20 +654,20 @@ esp_err_t SavePost(httpd_req_t* req) {
         got += n;
     }
     std::string ssid = Trim(FormValue(body, "ssid"));
-    std::string pass = FormValue(body, "pass");
-    while (!pass.empty() && (pass.back() == '\r' || pass.back() == '\n')) {
-        pass.pop_back();
-    }
-    std::string key = Trim(FormValue(body, "key"));
+    std::string pass = Trim(FormValue(body, "pass"));
+    std::string key = StripSecret(FormValue(body, "key"));
     std::string model = Trim(FormValue(body, "model"));
-    std::string drive_id = Trim(FormValue(body, "drvid"));
-    std::string drive_secret = FormValue(body, "drvsecret");
-    std::string quiet_start = FormValue(body, "qstart");
-    std::string quiet_end = FormValue(body, "qend");
+    std::string drive_id = StripSecret(FormValue(body, "drvid"));
+    std::string drive_secret = StripSecret(FormValue(body, "drvsecret"));
+    std::string quiet_start = Trim(FormValue(body, "qstart"));
+    std::string quiet_end = Trim(FormValue(body, "qend"));
     std::string ota_url = Trim(FormValue(body, "ota"));
     ESP_LOGI(TAG, "portal save ssid='%s' ssid_len=%u pass_len=%u key_len=%u", ssid.c_str(),
              static_cast<unsigned>(ssid.size()), static_cast<unsigned>(pass.size()),
              static_cast<unsigned>(key.size()));
+    if (ssid.empty()) {
+        ssid = pending.wifi_ssid;
+    }
     if (ssid.empty() || ssid.size() > kMaxSsid) {
         httpd_resp_sendstr(req, "Wi-Fi name is required, up to 32 characters.");
         return ESP_OK;
@@ -556,17 +717,217 @@ esp_err_t SavePost(httpd_req_t* req) {
         httpd_resp_sendstr(req, "Saved settings did not read back. Try again.");
         return ESP_OK;
     }
-    ESP_LOGI(TAG, "NVS saved ssid='%s' pass_len=%u", check.wifi_ssid.c_str(),
-             static_cast<unsigned>(check.wifi_pass.size()));
+    ESP_LOGI(TAG, "NVS saved ssid='%s' pass_len=%u key_len=%u", check.wifi_ssid.c_str(),
+             static_cast<unsigned>(check.wifi_pass.size()), static_cast<unsigned>(check.api_key.size()));
+    pending = check;
+    std::string page =
+        "<!doctype html><html><head><meta name=viewport content='width=device-width'>"
+        "<title>Saved</title>"
+        "<style>body{font-family:sans-serif;background:#1a120c;color:#f0d2a0;margin:16px}"
+        "button{font-size:16px;width:100%;margin:6px 0;padding:8px;background:#c45a12;color:#fff;border:0}"
+        ".mask{font-family:monospace;font-size:14px;padding:8px;background:#2a1c12}</style></head><body>"
+        "<h1>Saved</h1><div class=mask>Wi-Fi password: " +
+        HtmlEscape(MaskSecret(check.wifi_pass)) + "<br>Gemini key: " + HtmlEscape(MaskSecret(check.api_key)) +
+        "<br>Drive client id: " + HtmlEscape(MaskSecret(check.drive_client_id)) +
+        "<br>Drive secret: " + HtmlEscape(MaskSecret(check.drive_client_secret)) +
+        "</div><p>These are the first 4 and last 4 characters, plus the length.</p>"
+        "<form method=POST action=/test><button type=submit>Test Gemini key</button></form>"
+        "<form method=POST action=/reboot><button type=submit>Reboot</button></form>"
+        "<p><a href='/'>Back to setup</a></p></body></html>";
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, page.c_str(), page.size());
+}
+
+bool BringStaUpForTest() {
+    if (connected) {
+        return true;
+    }
+    DeviceSettings use = pending.wifi_ssid.empty() ? LoadSettings() : pending;
+    if (use.wifi_ssid.empty()) {
+        SetStatus("no Wi-Fi name saved");
+        return false;
+    }
+    if (!EnsureWifi()) {
+        return false;
+    }
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_wifi_get_mode(&mode);
+    if (mode != WIFI_MODE_APSTA && mode != WIFI_MODE_STA) {
+        esp_wifi_set_mode(http_server ? WIFI_MODE_APSTA : WIFI_MODE_STA);
+    }
+    wifi_config_t sta = {};
+    FillStaConfig(&sta, use);
+    if (esp_wifi_set_config(WIFI_IF_STA, &sta) != ESP_OK) {
+        SetStatus("wifi failed to start");
+        return false;
+    }
+    if (wifi_events) {
+        xEventGroupClearBits(wifi_events, kGotIpBit);
+    }
+    sta_reconnect = true;
+    ESP_LOGI(TAG, "test join '%s'", use.wifi_ssid.c_str());
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "test connect: %s", esp_err_to_name(err));
+    }
+    EventBits_t bits = xEventGroupWaitBits(wifi_events, kGotIpBit, pdFALSE, pdFALSE, pdMS_TO_TICKS(15000));
+    sta_reconnect = http_server == nullptr;
+    return (bits & kGotIpBit) != 0;
+}
+
+std::string CheckGeminiKey(const std::string& api_key) {
+    if (api_key.empty()) {
+        return "No Gemini key is saved.";
+    }
+    if (!BringStaUpForTest()) {
+        return std::string("Wi-Fi is not up. ") + status_text;
+    }
+    esp_http_client_config_t cfg = {};
+    cfg.url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1";
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.timeout_ms = 12000;
+    cfg.method = HTTP_METHOD_GET;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == nullptr) {
+        return "Could not start the key check.";
+    }
+    esp_http_client_set_header(client, "x-goog-api-key", api_key.c_str());
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        esp_http_client_cleanup(client);
+        ESP_LOGW(TAG, "key check open failed: %s", esp_err_to_name(err));
+        return "Could not reach Gemini.";
+    }
+    esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    char discard[128];
+    while (esp_http_client_read(client, discard, sizeof(discard)) > 0) {
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    ESP_LOGI(TAG, "key check http %d", status);
+    if (status == 200) {
+        return "OK, the Gemini key works.";
+    }
+    if (status == 400 || status == 401 || status == 403) {
+        return "Gemini rejected the key.";
+    }
+    if (status <= 0) {
+        return "Gemini did not answer.";
+    }
+    return "Gemini returned an error.";
+}
+
+struct KeyTestJob {
+    std::string key;
+    std::string result;
+    SemaphoreHandle_t done = nullptr;
+};
+
+void KeyTestTask(void* arg) {
+    auto* job = static_cast<KeyTestJob*>(arg);
+    job->result = CheckGeminiKey(job->key);
+    xSemaphoreGive(job->done);
+    vTaskDelete(nullptr);
+}
+
+std::string RunKeyTest(const std::string& key) {
+    static KeyTestJob job;
+    static bool busy = false;
+    if (busy) {
+        return "A key check is already running.";
+    }
+    busy = true;
+    job.key = key;
+    job.result.clear();
+    job.done = xSemaphoreCreateBinary();
+    if (job.done == nullptr) {
+        busy = false;
+        return "Could not start the key check.";
+    }
+    if (xTaskCreate(KeyTestTask, "keytest", 16384, &job, 4, nullptr) != pdPASS) {
+        vSemaphoreDelete(job.done);
+        job.done = nullptr;
+        busy = false;
+        return "Could not start the key check.";
+    }
+    std::string result = "The key check timed out.";
+    if (xSemaphoreTake(job.done, pdMS_TO_TICKS(40000)) == pdTRUE) {
+        result = job.result;
+        vSemaphoreDelete(job.done);
+        job.done = nullptr;
+        busy = false;
+    }
+    return result;
+}
+
+esp_err_t TestPost(httpd_req_t* req) {
+    LogRequest(req);
+    if (req->content_len > 0) {
+        char discard[64];
+        int left = req->content_len;
+        while (left > 0) {
+            int n = httpd_req_recv(req, discard, left > (int)sizeof(discard) ? (int)sizeof(discard) : left);
+            if (n <= 0) {
+                break;
+            }
+            left -= n;
+        }
+    }
+    std::string key = pending.api_key.empty() ? LoadSettings().api_key : pending.api_key;
+    std::string result = RunKeyTest(key);
+    std::string page =
+        "<!doctype html><html><head><meta name=viewport content='width=device-width'>"
+        "<title>Key test</title>"
+        "<style>body{font-family:sans-serif;background:#1a120c;color:#f0d2a0;margin:16px}"
+        "a{color:#9ddea0} .mask{font-family:monospace;padding:8px;background:#2a1c12}</style></head><body>"
+        "<h1>Key test</h1><div class=mask>" +
+        HtmlEscape(MaskSecret(key)) + "</div><p>" + HtmlEscape(result) +
+        "</p><p><a href='/'>Back to setup</a></p></body></html>";
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, page.c_str(), page.size());
+}
+
+esp_err_t RebootPost(httpd_req_t* req) {
+    LogRequest(req);
     portal_saved = true;
-    httpd_resp_sendstr(req, "Saved. Grumbletone is rebooting.");
+    httpd_resp_sendstr(req, "Rebooting.");
     return ESP_OK;
 }
 
+void StatusTask(void*) {
+    while (true) {
+        wifi_mode_t mode = WIFI_MODE_NULL;
+        if (wifi_ready) {
+            esp_wifi_get_mode(&mode);
+        }
+        esp_netif_ip_info_t ap_ip = {};
+        if (ap_netif) {
+            esp_netif_get_ip_info(ap_netif, &ap_ip);
+        }
+        int clients = 0;
+        wifi_sta_list_t list = {};
+        if (wifi_ready && esp_wifi_ap_get_sta_list(&list) == ESP_OK) {
+            clients = list.num;
+        }
+        ESP_LOGI(TAG,
+                 "st mode=%d ap=" IPSTR " clients=%d httpd=%d sta=%d reason=%d %s heap=%u",
+                 static_cast<int>(mode), IP2STR(&ap_ip.ip), clients, http_server ? 1 : 0,
+                 connected ? 1 : 0, last_reason, status_text.c_str(),
+                 static_cast<unsigned>(esp_get_free_heap_size()));
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
 esp_err_t RedirectGet(httpd_req_t* req) {
+    LogRequest(req);
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
     return httpd_resp_send(req, nullptr, 0);
+}
+
+esp_err_t CaptiveGet(httpd_req_t* req) {
+    return RedirectGet(req);
 }
 
 void DnsTask(void*) {
@@ -580,10 +941,12 @@ void DnsTask(void*) {
     addr.sin_port = htons(53);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ESP_LOGE(TAG, "captive DNS bind failed");
         close(sock);
         vTaskDelete(nullptr);
         return;
     }
+    ESP_LOGI(TAG, "captive DNS up, every name answers 192.168.4.1");
     uint8_t buf[512];
     while (true) {
         sockaddr_in from = {};
@@ -592,12 +955,22 @@ void DnsTask(void*) {
         if (n < 12) {
             continue;
         }
+        // Walk the question name so AAAA queries are not answered with an IPv4 record.
+        int q = 12;
+        while (q < n && buf[q] != 0) {
+            q += buf[q] + 1;
+        }
+        uint16_t qtype = 0;
+        if (q + 4 < n) {
+            qtype = static_cast<uint16_t>((buf[q + 1] << 8) | buf[q + 2]);
+        }
         buf[2] = 0x81;
         buf[3] = 0x80;
         buf[6] = 0;
-        buf[7] = 1;
+        buf[7] = 0;
         int len = n;
-        if (len + 16 < (int)sizeof(buf)) {
+        if (qtype == 1 && len + 16 < (int)sizeof(buf)) {
+            buf[7] = 1;
             buf[len++] = 0xC0;
             buf[len++] = 0x0C;
             buf[len++] = 0x00;
@@ -645,6 +1018,15 @@ std::string WifiApName() { return ap_name; }
 bool WifiIsConnected() { return connected; }
 
 std::string WifiStatusText() { return status_text; }
+
+void WifiStartStatusLog() {
+    if (!status_task_started) {
+        xTaskCreate(StatusTask, "wifi_st", 4096, nullptr, 2, nullptr);
+        status_task_started = true;
+    }
+}
+
+std::string WifiTestGeminiKey(const std::string& api_key) { return RunKeyTest(StripSecret(api_key)); }
 
 bool WifiConnect(const DeviceSettings& settings, int timeout_ms) {
     if (!EnsureWifi()) {
@@ -711,6 +1093,18 @@ void WifiStartSetupPortal(const DeviceSettings& current) {
     esp_wifi_stop();
     sta_started = false;
 
+    // Scan before the setup AP is up. A scan inside the page handler hops off
+    // channel 1 and the phone never gets a response.
+    EnsureScanTask();
+    if (esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK && esp_wifi_start() == ESP_OK) {
+        scan_request = true;
+        WaitForScan(6000);
+        esp_wifi_stop();
+        sta_started = false;
+    } else {
+        ESP_LOGW(TAG, "pre-AP scan skipped");
+    }
+
     wifi_config_t ap = {};
     strncpy(reinterpret_cast<char*>(ap.ap.ssid), ap_name.c_str(), sizeof(ap.ap.ssid) - 1);
     ap.ap.ssid_len = ap_name.size();
@@ -728,15 +1122,20 @@ void WifiStartSetupPortal(const DeviceSettings& current) {
     }
     ApplyRadioTweaks();
     ApplyTxPower();
-    ESP_LOGI(TAG, "setup AP %s", ap_name.c_str());
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_wifi_get_mode(&mode);
+    ESP_LOGI(TAG, "setup wifi mode %d", static_cast<int>(mode));
+    EnsureApNetwork();
     PaintPortal(status_text == "online" || status_text == "not connected" ? "" : status_text.c_str());
 
     if (http_server == nullptr) {
         httpd_config_t http = HTTPD_DEFAULT_CONFIG();
         http.server_port = 80;
         http.stack_size = 12288;
+        http.max_uri_handlers = 16;
+        http.max_open_sockets = 7;
+        http.lru_purge_enable = true;
         http.uri_match_fn = httpd_uri_match_wildcard;
-        http.max_uri_handlers = 8;
         if (httpd_start(&http_server, &http) != ESP_OK) {
             ESP_LOGE(TAG, "setup http server failed");
             while (true) {
@@ -745,10 +1144,22 @@ void WifiStartSetupPortal(const DeviceSettings& current) {
         }
         httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = RootGet, .user_ctx = nullptr};
         httpd_uri_t save = {.uri = "/save", .method = HTTP_POST, .handler = SavePost, .user_ctx = nullptr};
-        httpd_uri_t any = {.uri = "/*", .method = HTTP_GET, .handler = RedirectGet, .user_ctx = nullptr};
+        const char* captive_paths[] = {"/generate_204", "/gen_204", "/hotspot-detect.html",
+                                       "/connecttest.txt", "/ncsi.txt"};
+        httpd_uri_t test = {.uri = "/test", .method = HTTP_POST, .handler = TestPost, .user_ctx = nullptr};
+        httpd_uri_t reboot = {.uri = "/reboot", .method = HTTP_POST, .handler = RebootPost, .user_ctx = nullptr};
         httpd_register_uri_handler(http_server, &root);
         httpd_register_uri_handler(http_server, &save);
+        httpd_register_uri_handler(http_server, &test);
+        httpd_register_uri_handler(http_server, &reboot);
+        for (const char* path : captive_paths) {
+            httpd_uri_t captive = {
+                .uri = path, .method = HTTP_GET, .handler = CaptiveGet, .user_ctx = nullptr};
+            httpd_register_uri_handler(http_server, &captive);
+        }
+        httpd_uri_t any = {.uri = "/*", .method = HTTP_GET, .handler = RedirectGet, .user_ctx = nullptr};
         httpd_register_uri_handler(http_server, &any);
+        ESP_LOGI(TAG, "httpd listening on 192.168.4.1:80");
     }
     if (!dns_started) {
         xTaskCreate(DnsTask, "dns", 4096, nullptr, 3, nullptr);

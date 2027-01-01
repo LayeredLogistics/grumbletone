@@ -86,8 +86,8 @@ The first install of this dual-OTA layout needs that full merged image. Later up
 
 1. After flashing, the screen shows `SETUP` and an open access point named `Grumbletone-XXXX`.
 2. Join that network from a phone or laptop.
-3. Open `http://192.168.4.1`.
-4. Pick a 2.4 GHz network from the scan list, or type the name. Enter the Wi-Fi password and your Gemini API key. The model field can stay `gemini-live-1`.
+3. Android should open the sign-in page by itself. If it does not, open `http://192.168.4.1`.
+4. Pick a 2.4 GHz network from the list, or type the name. The key fields are plain text, with Show/Hide, so a pasted key can be checked. Leave a field blank to keep the value already stored. Save, then confirm the masked first 4 and last 4 characters and the length. Test checks the Gemini key once Wi-Fi is up. Reboot when the masks look right. The model field can stay `gemini-live-1`.
 5. Drive client id and secret are optional. Leave them blank if you are not using Drive.
 6. Quiet hours default to 22 and 7.
 7. Save. The device reboots, plays a short boot chime, and joins Wi-Fi.
@@ -161,7 +161,7 @@ Host previews are rebuilt with `/usr/bin/python3 preview/render_faces.py`. The f
 
 A missing Wi-Fi name or API key opens the setup portal. It does not reboot in a loop. If the join fails, the screen and the setup page show the last reason in plain words, and the setup network opens again. The radio stays usable offline, the boot chime and menu tools still work, and quiet hours stay off until the clock has synced.
 
-USB serial logs at 115200. Look for `wifi` join lines, `STA_DISCONNECTED reason=`, and `audio_hw` codec and amp-enable lines.
+Open the native USB serial port. The console is USB Serial/JTAG, so ESPWebTool and a normal terminal both see the app logs. A status line prints every 5 seconds with the Wi-Fi mode, AP address, DHCP clients, web server, station state, last disconnect reason, and free heap. If USB is plugged in at boot, the firmware waits 2 seconds so a terminal can attach. The menu has API KEY, which shows the masked secrets, and RESTART. Look for `wifi` join lines, `STA_DISCONNECTED reason=`, and `audio_hw` codec and amp-enable lines.
 
 A failed Gemini connection, a rejected key, or a dropped link shows the popped-tube error face and a short hint. Tap the right button to try again.
 

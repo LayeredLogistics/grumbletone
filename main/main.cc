@@ -30,6 +30,7 @@
 #include <esp_heap_caps.h>
 #include <cJSON.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 #include <esp_netif_sntp.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -640,6 +641,31 @@ void ApplyMenuChoice() {
         WifiStartSetupPortal(g_settings);
         return;
     }
+    if (strcmp(item, "API KEY") == 0) {
+        InfoCard card;
+        card.title = "API KEY";
+        card.value = MaskSecret(g_settings.api_key);
+        card.detail = "WIFI " + MaskSecret(g_settings.wifi_pass);
+        card.lines.push_back("ID " + MaskSecret(g_settings.drive_client_id));
+        card.lines.push_back("SEC " + MaskSecret(g_settings.drive_client_secret));
+        if (!WifiIsConnected()) {
+            card.lines.push_back("WI-FI DOWN");
+            card.lines.push_back("TEST NEEDS WI-FI");
+        } else {
+            SetStatus("KEY", "Testing");
+            std::string result = WifiTestGeminiKey(g_settings.api_key);
+            card.lines.push_back(result);
+            SetStatus("KEY", result);
+        }
+        CardsPush(card);
+        MenuClose();
+        return;
+    }
+    if (strcmp(item, "RESTART") == 0) {
+        MenuClose();
+        ESP_LOGI(TAG, "restart from menu");
+        esp_restart();
+    }
     if (strcmp(item, "DISPLAY") == 0) {
         MenuClose();
         DisplayGetGap(&g_gap_saved_x, &g_gap_saved_y);
@@ -967,6 +993,15 @@ extern "C" void app_main(void) {
     usb.mode = GPIO_MODE_INPUT;
     usb.pin_bit_mask = 1ULL << POWER_USB_DETECT_PIN;
     gpio_config(&usb);
+
+    ESP_LOGI(TAG, "Grumbletone boot, console USB Serial/JTAG");
+    WifiStartStatusLog();
+    // No reset button, and boot is fast. Hold the banner only while USB is plugged in
+    // so a terminal opened after the cable can still catch the first lines.
+    if (gpio_get_level(POWER_USB_DETECT_PIN) == 1) {
+        ESP_LOGI(TAG, "USB connected, waiting 2 s");
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
 
     bool display_ok = DisplayInit();
     SetStatus("WARMING", "Tubes coming up");
@@ -1658,7 +1693,7 @@ extern "C" void app_main(void) {
 
     g_talk_q = xQueueCreate(4, sizeof(TalkCmd));
     xTaskCreate(TalkTask, "talk", 12288, nullptr, 5, nullptr);
-    xTaskCreate(ControlTask, "control", 8192, nullptr, 5, nullptr);
+    xTaskCreate(ControlTask, "control", 16384, nullptr, 5, nullptr);
 
     OtaMarkValid();
     ESP_LOGI(TAG, "Grumbletone ready");

@@ -15,3 +15,7 @@ std::string WifiApName();
 bool WifiIsConnected();
 // Plain-language last disconnect or join result. Empty when online.
 std::string WifiStatusText();
+// Prints mode, AP, DHCP, httpd, STA, and heap every 5 s.
+void WifiStartStatusLog();
+// One models-list call. Returns OK or a short error. Does not log the key.
+std::string WifiTestGeminiKey(const std::string& api_key);

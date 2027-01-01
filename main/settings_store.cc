@@ -109,3 +109,17 @@ bool SaveSettings(const DeviceSettings& s) {
 bool SettingsReady(const DeviceSettings& s) {
     return !s.wifi_ssid.empty() && !s.api_key.empty();
 }
+
+std::string MaskSecret(const std::string& value) {
+    if (value.empty()) {
+        return "not set";
+    }
+    std::string out;
+    if (value.size() <= 8) {
+        out.assign(value.size(), '*');
+    } else {
+        out = value.substr(0, 4) + "..." + value.substr(value.size() - 4);
+    }
+    out += ", " + std::to_string(value.size()) + " chars";
+    return out;
+}
