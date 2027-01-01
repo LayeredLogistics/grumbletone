@@ -127,4 +127,8 @@ private:
 
 const char* StateName(State state);
 
+// Opens the Live socket, sends setup, and closes. Empty string means the
+// socket and the model both worked. Does not log the key.
+std::string ProbeLiveSocket(const std::string& api_key, const std::string& model);
+
 }  // namespace gemini_live

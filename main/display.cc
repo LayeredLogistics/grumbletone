@@ -5,6 +5,7 @@
 
 #include <driver/ledc.h>
 #include <driver/spi_master.h>
+#include <esp_cache.h>
 #include <esp_heap_caps.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -21,10 +22,15 @@
 
 namespace {
 esp_lcd_panel_handle_t panel = nullptr;
+esp_lcd_panel_io_handle_t panel_io = nullptr;
 uint16_t* fb = nullptr;
 uint16_t* tx = nullptr;
+uint16_t* tx_next = nullptr;
 constexpr int kStripRows = 16;
 SemaphoreHandle_t draw_mu = nullptr;
+SemaphoreHandle_t color_done = nullptr;
+bool color_inflight = false;
+int tx_slot = 0;
 int gap_x = 0;
 int gap_y = 0;
 int gap_index = 0;
@@ -106,9 +112,30 @@ uint16_t Rgb(uint8_t r, uint8_t g, uint8_t b) {
 
 bool DisplayReady() { return panel != nullptr && fb != nullptr && tx != nullptr; }
 
+bool OnColorDone(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void*) {
+    BaseType_t woken = pdFALSE;
+    if (color_done) {
+        xSemaphoreGiveFromISR(color_done, &woken);
+    }
+    return woken == pdTRUE;
+}
+
+void WaitColorDone() {
+    if (!color_inflight || color_done == nullptr) {
+        return;
+    }
+    if (xSemaphoreTake(color_done, pdMS_TO_TICKS(200)) != pdTRUE) {
+        ESP_LOGW(TAG, "strip DMA wait timed out");
+    }
+    color_inflight = false;
+}
+
 bool DisplayInit() {
     if (draw_mu == nullptr) {
         draw_mu = xSemaphoreCreateRecursiveMutex();
+    }
+    if (color_done == nullptr) {
+        color_done = xSemaphoreCreateBinary();
     }
     spi_bus_config_t buscfg = {};
     buscfg.mosi_io_num = DISPLAY_SPI_MOSI_PIN;
@@ -122,19 +149,20 @@ bool DisplayInit() {
         return false;
     }
 
-    esp_lcd_panel_io_handle_t io = nullptr;
     esp_lcd_panel_io_spi_config_t io_config = {};
     io_config.cs_gpio_num = DISPLAY_SPI_CS_PIN;
     io_config.dc_gpio_num = DISPLAY_SPI_DC_PIN;
     io_config.spi_mode = 0;
     io_config.pclk_hz = DISPLAY_SPI_SCLK_HZ;
-    io_config.trans_queue_depth = 10;
+    io_config.trans_queue_depth = 4;
     io_config.lcd_cmd_bits = 8;
     io_config.lcd_param_bits = 8;
-    if (esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &io) != ESP_OK) {
+    io_config.on_color_trans_done = OnColorDone;
+    if (esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &panel_io) != ESP_OK) {
         ESP_LOGE(TAG, "panel IO init failed");
         return false;
     }
+    esp_lcd_panel_io_handle_t io = panel_io;
 
     esp_lcd_panel_dev_config_t panel_config = {};
     panel_config.reset_gpio_num = DISPLAY_SPI_RESET_PIN;
@@ -154,12 +182,17 @@ bool DisplayInit() {
 
     fb = static_cast<uint16_t*>(
         heap_caps_malloc(DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
-    // SPI needs a DMA-capable bounce buffer. A 16-row strip stays in internal RAM;
-    // the full frame stays in PSRAM.
-    tx = static_cast<uint16_t*>(
-        heap_caps_malloc(DISPLAY_WIDTH * kStripRows * sizeof(uint16_t), MALLOC_CAP_DMA));
-    if (fb == nullptr || tx == nullptr) {
-        ESP_LOGE(TAG, "framebuffer alloc failed");
+    // SPI needs DMA-capable bounce buffers. Two 16-row strips stay in internal
+    // RAM so the next strip can be filled while the previous DMA is in flight.
+    // The full frame stays in PSRAM.
+    const size_t strip_bytes = DISPLAY_WIDTH * kStripRows * sizeof(uint16_t);
+    tx = static_cast<uint16_t*>(heap_caps_malloc(strip_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    tx_next = static_cast<uint16_t*>(heap_caps_malloc(strip_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (fb == nullptr || tx == nullptr || tx_next == nullptr) {
+        ESP_LOGE(TAG, "framebuffer alloc failed dma_internal free=%u largest=%u",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(
+                     heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
         panel = nullptr;
         return false;
     }
@@ -206,23 +239,41 @@ uint16_t* DisplayFramebuffer() { return fb; }
 
 void DisplayFlush() {
     Lock();
-    if (panel == nullptr || fb == nullptr || tx == nullptr) {
+    if (panel == nullptr || fb == nullptr || tx == nullptr || tx_next == nullptr) {
         Unlock();
         return;
     }
-    // SPI panels want the high byte first. Send 16-row strips from the DMA buffer.
+    // PSRAM is cacheable. Write the CPU cache back before the strip copies read it.
+    esp_cache_msync(fb, DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t),
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    // SPI panels want the high byte first. Send 16-row strips from DMA buffers.
+    // draw_bitmap queues the transfer and returns; the strip buffer must stay
+    // untouched until on_color_trans_done.
     for (int y = 0; y < DISPLAY_HEIGHT; y += kStripRows) {
         int rows = DISPLAY_HEIGHT - y;
         if (rows > kStripRows) {
             rows = kStripRows;
         }
+        uint16_t* strip = (tx_slot == 0) ? tx : tx_next;
+        // The buffer we are about to fill may still be in the previous DMA.
+        WaitColorDone();
         for (int i = 0; i < DISPLAY_WIDTH * rows; ++i) {
             uint16_t c = fb[y * DISPLAY_WIDTH + i];
-            tx[i] = static_cast<uint16_t>((c << 8) | (c >> 8));
+            strip[i] = static_cast<uint16_t>((c << 8) | (c >> 8));
+        }
+        if (color_done) {
+            xSemaphoreTake(color_done, 0);
         }
         // Exclusive end coordinates.
-        esp_lcd_panel_draw_bitmap(panel, 0, y, DISPLAY_WIDTH, y + rows, tx);
+        esp_err_t err = esp_lcd_panel_draw_bitmap(panel, 0, y, DISPLAY_WIDTH, y + rows, strip);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "strip y=%d draw failed: %s", y, esp_err_to_name(err));
+            break;
+        }
+        color_inflight = true;
+        tx_slot ^= 1;
     }
+    WaitColorDone();
     Unlock();
 }
 

@@ -17,5 +17,8 @@ bool WifiIsConnected();
 std::string WifiStatusText();
 // Prints mode, AP, DHCP, httpd, STA, and heap every 5 s.
 void WifiStartStatusLog();
-// One models-list call. Returns OK or a short error. Does not log the key.
+// Starts SNTP once and waits until the clock is past 2023, or timeout.
+bool WifiEnsureClock(int timeout_ms);
+void WifiNoteGeminiStatus(const std::string& text);
+// Checks the key, the saved model, and the Live socket. Does not log the key.
 std::string WifiTestGeminiKey(const std::string& api_key);

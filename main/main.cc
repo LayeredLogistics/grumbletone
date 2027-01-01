@@ -174,10 +174,24 @@ void AudioTask(void*) {
     int16_t mic[kFrame];
     int16_t spk[kFrame];
     int16_t up[kFrame];
+    int read_misses = 0;
     while (true) {
-        if (!AudioHwReady() || AudioHwRead(mic, kFrame) != kFrame) {
+        if (!AudioHwReady()) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
+        }
+        // Playback must not depend on a successful mic read. A stuck RX path
+        // used to skip every speaker write after the boot chime.
+        bool got_mic = AudioHwRead(mic, kFrame) == kFrame;
+        if (!got_mic) {
+            memset(mic, 0, sizeof(mic));
+            read_misses++;
+            if (read_misses <= 4 || (read_misses % 50) == 0) {
+                ESP_LOGW(TAG, "mic read missed, still playing speaker amp=%d",
+                         AudioHwAmpEnabled() ? 1 : 0);
+            }
+        } else {
+            read_misses = 0;
         }
         if (g_interrupt.exchange(false)) {
             PlayClear();
@@ -196,8 +210,14 @@ void AudioTask(void*) {
             }
             g_play_r.store(r);
         }
-        AudioHwWrite(spk, kFrame);
+        if (AudioHwWrite(spk, kFrame) != kFrame) {
+            ESP_LOGW(TAG, "speaker write failed amp=%d", AudioHwAmpEnabled() ? 1 : 0);
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
 
+        if (!got_mic) {
+            continue;
+        }
         // PushMic only queues. TLS send happens on the Gemini send task.
         int n = Downsample24to16(mic, kFrame, up, kFrame);
         if (g_talking.load() && g_live.session_open()) {
@@ -235,6 +255,7 @@ void TalkTask(void*) {
                 g_talking.store(false);
                 SetStatus("ERROR", g_live.last_error());
                 g_state_mood = FaceMood::kError;
+                WifiNoteGeminiStatus(g_live.last_error());
             } else {
                 g_talking.store(true);
                 SetStatus("LISTEN");
@@ -251,6 +272,7 @@ void TalkTask(void*) {
             if (!g_live.EnsureSession()) {
                 SetStatus("ERROR", g_live.last_error());
                 g_state_mood = FaceMood::kError;
+                WifiNoteGeminiStatus(g_live.last_error());
                 ArmBenchWake();
             } else {
                 g_wake_session.store(true);
@@ -269,16 +291,15 @@ void DrawHint(const std::string& hint) {
     if (hint.empty()) {
         return;
     }
-    // Two short lines above the banner. The 5x7 font fits 21 characters.
-    std::string line1 = hint.substr(0, 21);
-    std::string line2;
-    if (hint.size() > 21) {
-        line2 = hint.substr(21, 21);
-    }
-    DisplayFillRect(0, 100, 128, 18, Rgb(20, 12, 6));
-    DisplayText(2, 101, line1.c_str(), Rgb(240, 200, 120), 1);
-    if (!line2.empty()) {
-        DisplayText(2, 110, line2.c_str(), Rgb(240, 200, 120), 1);
+    // Four short lines above the banner. The 5x7 font fits 21 characters.
+    DisplayFillRect(0, 82, 128, 36, Rgb(20, 12, 6));
+    for (int i = 0; i < 4; ++i) {
+        size_t off = static_cast<size_t>(i) * 21;
+        if (off >= hint.size()) {
+            break;
+        }
+        std::string line = hint.substr(off, 21);
+        DisplayText(2, 83 + i * 9, line.c_str(), Rgb(240, 200, 120), 1);
     }
 }
 
@@ -428,7 +449,10 @@ void DrawStatus() {
 }
 
 void PlayIdleSound(int kind) {
+    ESP_LOGI(TAG, "SFX idle kind=%d play=%d amp=%d gemini=%d", kind, g_play ? 1 : 0,
+             AudioHwAmpEnabled() ? 1 : 0, g_live.session_open() ? 1 : 0);
     if (g_play == nullptr || kind <= 0) {
+        ESP_LOGW(TAG, "SFX idle skipped");
         return;
     }
     int16_t chunk[240];
@@ -452,7 +476,10 @@ void PlayIdleSound(int kind) {
 }
 
 void PlayTone(int hz, int ms, int amp) {
+    ESP_LOGI(TAG, "SFX tone hz=%d ms=%d play=%d amp_gpio=%d", hz, ms, g_play ? 1 : 0,
+             AudioHwAmpEnabled() ? 1 : 0);
     if (g_play == nullptr || hz <= 0 || ms <= 0) {
+        ESP_LOGW(TAG, "SFX tone skipped");
         return;
     }
     int samples = 24000 * ms / 1000;
@@ -476,8 +503,38 @@ void PlayBootChime() {
     PlayTone(520, 80, 3500);
 }
 
-void PlayGrumble(bool critical) {
+void PlayTubePop() {
+    ESP_LOGI(TAG, "SFX tube-pop play=%d amp=%d gemini=%d", g_play ? 1 : 0,
+             AudioHwAmpEnabled() ? 1 : 0, g_live.session_open() ? 1 : 0);
     if (g_play == nullptr) {
+        ESP_LOGW(TAG, "SFX tube-pop skipped");
+        return;
+    }
+    int16_t chunk[240];
+    for (int b = 0; b < 14; ++b) {
+        for (int i = 0; i < 240; ++i) {
+            float t = static_cast<float>(b * 240 + i) / 24000.f;
+            float env = 1.f - t * 2.2f;
+            if (env < 0.f) {
+                env = 0.f;
+            }
+            float pop = std::sin(t * (420.f - b * 18.f) * 6.2832f);
+            float grit = ((i * 53 + b * 19) % 23) / 23.f - 0.5f;
+            chunk[i] = static_cast<int16_t>((pop * 0.45f + grit * 0.55f) * env * 8000.f);
+        }
+        PlayPush(chunk, 240);
+    }
+}
+
+void PlayClick() {
+    PlayTone(1400, 35, 3800);
+}
+
+void PlayGrumble(bool critical) {
+    ESP_LOGI(TAG, "SFX grumble critical=%d play=%d amp=%d", critical ? 1 : 0, g_play ? 1 : 0,
+             AudioHwAmpEnabled() ? 1 : 0);
+    if (g_play == nullptr) {
+        ESP_LOGW(TAG, "SFX grumble skipped");
         return;
     }
     // Short local rumble. No Gemini session.
@@ -842,6 +899,7 @@ void ControlTask(void*) {
         if (!left && left_was && !left_back && !both_fired) {
             int64_t held = now - left_down_us;
             if (held > 30000 && held < 800000 && !g_locked.load()) {
+                PlayClick();
                 if (g_volume_mode.load()) {
                     g_settings.volume -= 10;
                     if (g_settings.volume < 10) {
@@ -871,6 +929,7 @@ void ControlTask(void*) {
         if (!right && right_was && !both_fired) {
             int64_t held = now - right_down_us;
             if (held > 30000 && held < 800000 && !g_locked.load()) {
+                PlayClick();
                 if (g_volume_mode.load()) {
                     g_settings.volume += 10;
                     if (g_settings.volume > 100) {
@@ -1033,10 +1092,17 @@ extern "C" void app_main(void) {
         AudioHwSetVolume(QuietVolume(g_settings.volume));
     }
 
+    ESP_LOGI(TAG, "playback ring dma_internal free=%u largest=%u",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
     g_play = static_cast<int16_t*>(
         heap_caps_malloc(kPlayCap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (g_play == nullptr) {
+        ESP_LOGW(TAG, "playback ring PSRAM alloc failed, trying internal");
         g_play = static_cast<int16_t*>(malloc(kPlayCap * sizeof(int16_t)));
+    }
+    if (g_play == nullptr) {
+        ESP_LOGE(TAG, "playback ring alloc failed");
     }
 
     if (display_ok) {
@@ -1085,11 +1151,7 @@ extern "C" void app_main(void) {
         WifiStartSetupPortal(g_settings);
     }
 
-    setenv("TZ", "EST5EDT,M3.2.0,M11.1.0", 1);
-    tzset();
-    esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-    sntp.sync_cb = [](struct timeval*) { QuietNoteClockSynced(); };
-    esp_netif_sntp_init(&sntp);
+    WifiEnsureClock(8000);
     NotebooksPurgeExpired();
 
     gemini_live::Config cfg;
@@ -1136,6 +1198,7 @@ extern "C" void app_main(void) {
                 g_status = "ERROR";
                 g_state_mood = FaceMood::kError;
                 g_detail = g_live.last_error();
+                WifiNoteGeminiStatus(g_detail);
                 break;
             case gemini_live::State::kIdle:
                 g_status = "IDLE";
@@ -1159,6 +1222,8 @@ extern "C" void app_main(void) {
         g_status = "ERROR";
         g_state_mood = FaceMood::kError;
         g_detail = message;
+        WifiNoteGeminiStatus(message);
+        PlayTubePop();
         MoodCrank();
     };
     cb.on_input_transcript = [](const std::string& text) { TranscriptAdd("Owner", text); };

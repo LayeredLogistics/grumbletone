@@ -1,7 +1,11 @@
 #include "wifi_portal.h"
 
 #include "display.h"
+#include "quiet.h"
 
+#include "gemini_live/gemini_live.h"
+
+#include <cJSON.h>
 #include <esp_crt_bundle.h>
 #include <esp_event.h>
 #include <esp_http_client.h>
@@ -9,6 +13,7 @@
 #include <esp_log.h>
 #include <esp_mac.h>
 #include <esp_netif.h>
+#include <esp_netif_sntp.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <esp_timer.h>
@@ -25,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -48,6 +54,8 @@ int reconnect_backoff_ms = 1000;
 esp_timer_handle_t reconnect_timer = nullptr;
 std::string ap_name;
 std::string status_text = "not connected";
+std::string gemini_status;
+bool clock_started = false;
 int last_reason = 0;
 DeviceSettings pending;
 bool portal_saved = false;
@@ -565,6 +573,7 @@ esp_err_t RootGet(httpd_req_t* req) {
         "<h1>Grumbletone</h1>"
         "<div class=status>Status: " +
         HtmlEscape(status_text) +
+        (gemini_status.empty() ? "" : ("<br>Gemini: " + HtmlEscape(gemini_status))) +
         "</div>"
         "<p>Pick a 2.4 GHz network, or type the name. Then enter the Wi-Fi password and a Gemini API key. "
         "The key stays in this device's flash.</p>"
@@ -783,40 +792,122 @@ std::string CheckGeminiKey(const std::string& api_key) {
     if (!BringStaUpForTest()) {
         return std::string("Wi-Fi is not up. ") + status_text;
     }
-    esp_http_client_config_t cfg = {};
-    cfg.url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1";
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.timeout_ms = 12000;
-    cfg.method = HTTP_METHOD_GET;
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client == nullptr) {
-        return "Could not start the key check.";
+    if (!WifiEnsureClock(8000)) {
+        return "clock not synced, TLS cannot check certs";
     }
-    esp_http_client_set_header(client, "x-goog-api-key", api_key.c_str());
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) {
+
+    auto http_get = [&](const std::string& url, int* status_out, std::string* body_out) -> std::string {
+        esp_http_client_config_t cfg = {};
+        cfg.url = url.c_str();
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
+        cfg.timeout_ms = 12000;
+        cfg.method = HTTP_METHOD_GET;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client == nullptr) {
+            return "Could not start the key check.";
+        }
+        esp_http_client_set_header(client, "x-goog-api-key", api_key.c_str());
+        esp_err_t err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) {
+            esp_http_client_cleanup(client);
+            ESP_LOGW(TAG, "Gemini HTTP open failed: %s", esp_err_to_name(err));
+            if (err == ESP_ERR_HTTP_CONNECT) {
+                return "DNS or TLS failed talking to Gemini.";
+            }
+            return std::string("Gemini HTTP open failed: ") + esp_err_to_name(err);
+        }
+        esp_http_client_fetch_headers(client);
+        int status = esp_http_client_get_status_code(client);
+        std::string body;
+        char chunk[128];
+        while (body.size() < 768) {
+            int n = esp_http_client_read(client, chunk, sizeof(chunk));
+            if (n <= 0) {
+                break;
+            }
+            body.append(chunk, n);
+        }
+        esp_http_client_close(client);
         esp_http_client_cleanup(client);
-        ESP_LOGW(TAG, "key check open failed: %s", esp_err_to_name(err));
-        return "Could not reach Gemini.";
+        *status_out = status;
+        *body_out = body;
+        ESP_LOGI(TAG, "Gemini HTTP %d body=%s", status, body.substr(0, 180).c_str());
+        return {};
+    };
+
+    auto google_msg = [](const std::string& body) {
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (root == nullptr) {
+            return body.substr(0, 96);
+        }
+        std::string msg;
+        const cJSON* err = cJSON_GetObjectItem(root, "error");
+        const cJSON* message = err ? cJSON_GetObjectItem(err, "message") : nullptr;
+        if (cJSON_IsString(message) && message->valuestring) {
+            msg = message->valuestring;
+        } else {
+            msg = body.substr(0, 96);
+        }
+        cJSON_Delete(root);
+        if (msg.size() > 96) {
+            msg.resize(96);
+        }
+        return msg;
+    };
+
+    int status = 0;
+    std::string body;
+    std::string open_err = http_get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+                                    &status, &body);
+    std::string report;
+    if (!open_err.empty()) {
+        report = "key failed: " + open_err;
+        gemini_status = report;
+        return report;
     }
-    esp_http_client_fetch_headers(client);
-    int status = esp_http_client_get_status_code(client);
-    char discard[128];
-    while (esp_http_client_read(client, discard, sizeof(discard)) > 0) {
+    if (status != 200) {
+        char buf[140];
+        snprintf(buf, sizeof(buf), "key failed: HTTP %d %s", status, google_msg(body).c_str());
+        report = buf;
+        gemini_status = report;
+        return report;
     }
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
-    ESP_LOGI(TAG, "key check http %d", status);
-    if (status == 200) {
-        return "OK, the Gemini key works.";
+    report = "key OK";
+
+    std::string model = pending.model.empty() ? LoadSettings().model : pending.model;
+    if (model.empty()) {
+        model = "gemini-live-1";
     }
-    if (status == 400 || status == 401 || status == 403) {
-        return "Gemini rejected the key.";
+    if (model.rfind("models/", 0) == 0) {
+        model = model.substr(7);
     }
-    if (status <= 0) {
-        return "Gemini did not answer.";
+    status = 0;
+    body.clear();
+    open_err = http_get("https://generativelanguage.googleapis.com/v1beta/models/" + model, &status, &body);
+    if (!open_err.empty()) {
+        report += "\nmodel failed: " + open_err;
+        gemini_status = report;
+        return report;
     }
-    return "Gemini returned an error.";
+    if (status != 200) {
+        char buf[140];
+        snprintf(buf, sizeof(buf), "model failed: HTTP %d %s", status, google_msg(body).c_str());
+        report += "\n";
+        report += buf;
+        gemini_status = report;
+        return report;
+    }
+    report += "\nmodel OK";
+
+    std::string live = gemini_live::ProbeLiveSocket(api_key, model);
+    if (live.empty()) {
+        report += "\nLive socket OK";
+    } else {
+        report += "\nLive socket failed: " + live;
+    }
+    gemini_status = report;
+    ESP_LOGI(TAG, "Gemini test: %s", report.c_str());
+    return report;
 }
 
 struct KeyTestJob {
@@ -846,14 +937,14 @@ std::string RunKeyTest(const std::string& key) {
         busy = false;
         return "Could not start the key check.";
     }
-    if (xTaskCreate(KeyTestTask, "keytest", 16384, &job, 4, nullptr) != pdPASS) {
+    if (xTaskCreate(KeyTestTask, "keytest", 20480, &job, 4, nullptr) != pdPASS) {
         vSemaphoreDelete(job.done);
         job.done = nullptr;
         busy = false;
         return "Could not start the key check.";
     }
     std::string result = "The key check timed out.";
-    if (xSemaphoreTake(job.done, pdMS_TO_TICKS(40000)) == pdTRUE) {
+    if (xSemaphoreTake(job.done, pdMS_TO_TICKS(70000)) == pdTRUE) {
         result = job.result;
         vSemaphoreDelete(job.done);
         job.done = nullptr;
@@ -883,8 +974,16 @@ esp_err_t TestPost(httpd_req_t* req) {
         "<style>body{font-family:sans-serif;background:#1a120c;color:#f0d2a0;margin:16px}"
         "a{color:#9ddea0} .mask{font-family:monospace;padding:8px;background:#2a1c12}</style></head><body>"
         "<h1>Key test</h1><div class=mask>" +
-        HtmlEscape(MaskSecret(key)) + "</div><p>" + HtmlEscape(result) +
-        "</p><p><a href='/'>Back to setup</a></p></body></html>";
+        HtmlEscape(MaskSecret(key)) + "</div><p>";
+    std::string html_result = HtmlEscape(result);
+    for (size_t i = 0; i < html_result.size(); ++i) {
+        if (html_result[i] == '\n') {
+            page += "<br>";
+        } else {
+            page.push_back(html_result[i]);
+        }
+    }
+    page += "</p><p><a href='/'>Back to setup</a></p></body></html>";
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, page.c_str(), page.size());
 }
@@ -1029,6 +1128,34 @@ void WifiStartStatusLog() {
 }
 
 std::string WifiTestGeminiKey(const std::string& api_key) { return RunKeyTest(StripSecret(api_key)); }
+
+void WifiNoteGeminiStatus(const std::string& text) { gemini_status = text; }
+
+bool WifiEnsureClock(int timeout_ms) {
+    if (!clock_started) {
+        setenv("TZ", "EST5EDT,M3.2.0,M11.1.0", 1);
+        tzset();
+        esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        sntp.sync_cb = [](struct timeval*) { QuietNoteClockSynced(); };
+        esp_err_t err = esp_netif_sntp_init(&sntp);
+        ESP_LOGI(TAG, "SNTP start: %s", esp_err_to_name(err));
+        clock_started = (err == ESP_OK || err == ESP_ERR_INVALID_STATE);
+    }
+    if (time(nullptr) >= 1700000000) {
+        QuietNoteClockSynced();
+        return true;
+    }
+    ESP_LOGI(TAG, "waiting for SNTP, unix=%ld", static_cast<long>(time(nullptr)));
+    esp_netif_sntp_sync_wait(pdMS_TO_TICKS(timeout_ms));
+    bool ok = time(nullptr) >= 1700000000;
+    if (ok) {
+        QuietNoteClockSynced();
+        ESP_LOGI(TAG, "clock synced unix=%ld", static_cast<long>(time(nullptr)));
+    } else {
+        ESP_LOGW(TAG, "clock still unsynced unix=%ld", static_cast<long>(time(nullptr)));
+    }
+    return ok;
+}
 
 bool WifiConnect(const DeviceSettings& settings, int timeout_ms) {
     if (!EnsureWifi()) {

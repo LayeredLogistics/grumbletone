@@ -3,8 +3,10 @@
 #include <cJSON.h>
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
+#include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_tls_errors.h>
 #include <esp_websocket_client.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
@@ -13,7 +15,9 @@
 #include <mbedtls/base64.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -66,6 +70,153 @@ std::vector<uint8_t> Base64Decode(const char* b64) {
     }
     out.resize(out_len);
     return out;
+}
+
+std::string Truncate(const std::string& text, size_t max) {
+    if (text.size() <= max) {
+        return text;
+    }
+    return text.substr(0, max);
+}
+
+std::string GoogleJsonMessage(const std::string& body) {
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) {
+        return Truncate(body, 96);
+    }
+    std::string msg;
+    const cJSON* err = cJSON_GetObjectItem(root, "error");
+    const cJSON* message = err ? cJSON_GetObjectItem(err, "message") : nullptr;
+    if (!cJSON_IsString(message)) {
+        message = cJSON_GetObjectItem(root, "message");
+    }
+    if (cJSON_IsString(message) && message->valuestring) {
+        msg = message->valuestring;
+    } else {
+        msg = Truncate(body, 96);
+    }
+    cJSON_Delete(root);
+    return Truncate(msg, 96);
+}
+
+bool ClockReady() {
+    return time(nullptr) >= 1700000000;
+}
+
+bool WaitForClock(int timeout_ms) {
+    if (ClockReady()) {
+        return true;
+    }
+    ESP_LOGW(TAG, "clock is %ld, waiting for SNTP before TLS", static_cast<long>(time(nullptr)));
+    int waited = 0;
+    while (waited < timeout_ms) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        waited += 200;
+        if (ClockReady()) {
+            ESP_LOGI(TAG, "clock synced, unix=%ld", static_cast<long>(time(nullptr)));
+            return true;
+        }
+    }
+    ESP_LOGE(TAG, "clock still %ld after %d ms; TLS cert check will fail",
+             static_cast<long>(time(nullptr)), timeout_ms);
+    return ClockReady();
+}
+
+std::string DescribeWsFailure(esp_websocket_event_data_t* data, int close_code,
+                              const std::string& close_reason, int http_status,
+                              const std::string& http_line) {
+    char buf[160];
+    if (data) {
+        const auto& err = data->error_handle;
+        ESP_LOGE(TAG,
+                 "ws fail type=%d tls_esp=%s tls_stack=%d cert_flags=0x%x handshake=%d errno=%d close=%d reason=%s",
+                 static_cast<int>(err.error_type), esp_err_to_name(err.esp_tls_last_esp_err),
+                 err.esp_tls_stack_err, err.esp_tls_cert_verify_flags, err.esp_ws_handshake_status_code,
+                 err.esp_transport_sock_errno, data->close_status_code, close_reason.c_str());
+        if (err.esp_tls_last_esp_err == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) {
+            return "DNS failed for Gemini";
+        }
+        if (err.esp_tls_cert_verify_flags != 0) {
+            snprintf(buf, sizeof(buf), "TLS cert failed flags=0x%x", err.esp_tls_cert_verify_flags);
+            return buf;
+        }
+        if (err.error_type == WEBSOCKET_ERROR_TYPE_TCP_TRANSPORT ||
+            err.esp_tls_last_esp_err == ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED) {
+            snprintf(buf, sizeof(buf), "TLS failed %s", esp_err_to_name(err.esp_tls_last_esp_err));
+            return buf;
+        }
+        if (err.esp_ws_handshake_status_code > 0) {
+            http_status = err.esp_ws_handshake_status_code;
+        }
+        if (data->close_status_code != 0) {
+            close_code = data->close_status_code;
+        }
+    }
+    if (http_status > 0 && http_status != 101) {
+        snprintf(buf, sizeof(buf), "HTTP %d", http_status);
+        std::string out = buf;
+        if (!http_line.empty()) {
+            out += " ";
+            out += Truncate(http_line, 48);
+        }
+        return out;
+    }
+    if (close_code != 0) {
+        snprintf(buf, sizeof(buf), "Live close %d", close_code);
+        std::string out = buf;
+        if (!close_reason.empty()) {
+            out += " ";
+            out += Truncate(close_reason, 48);
+        }
+        return out;
+    }
+    if (!http_line.empty()) {
+        return Truncate(http_line, 72);
+    }
+    return "could not reach Gemini Live";
+}
+
+std::string FetchGeminiErrorBody(const std::string& api_key) {
+    if (api_key.empty()) {
+        return {};
+    }
+    esp_http_client_config_t cfg = {};
+    cfg.url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1";
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.timeout_ms = 8000;
+    cfg.method = HTTP_METHOD_GET;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == nullptr) {
+        return {};
+    }
+    esp_http_client_set_header(client, "x-goog-api-key", api_key.c_str());
+    std::string body;
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+        esp_http_client_fetch_headers(client);
+        int status = esp_http_client_get_status_code(client);
+        char chunk[128];
+        while (body.size() < 512) {
+            int n = esp_http_client_read(client, chunk, sizeof(chunk));
+            if (n <= 0) {
+                break;
+            }
+            body.append(chunk, n);
+        }
+        ESP_LOGE(TAG, "Gemini HTTP diagnose status=%d body=%s", status, Truncate(body, 240).c_str());
+        if (status != 200) {
+            std::string msg = GoogleJsonMessage(body);
+            char buf[120];
+            snprintf(buf, sizeof(buf), "HTTP %d %s", status, msg.c_str());
+            body = Truncate(buf, 96);
+        } else {
+            body.clear();
+        }
+        esp_http_client_close(client);
+    } else {
+        ESP_LOGE(TAG, "Gemini HTTP diagnose open failed");
+    }
+    esp_http_client_cleanup(client);
+    return body;
 }
 
 std::string JsonEscapeFree(cJSON* root) {
@@ -141,6 +292,13 @@ struct Client::Impl {
     int connect_backoff_ms = 1000;
     int64_t next_connect_us = 0;
     std::string setup_error;
+    std::string connect_error;
+    std::string close_reason;
+    std::string http_line;
+    int close_code = 0;
+    int http_status = 0;
+    esp_websocket_event_data_t last_ws_error = {};
+    bool have_ws_error = false;
 
     char* rx = nullptr;
     size_t rx_len = 0;
@@ -498,8 +656,8 @@ struct Client::Impl {
             const cJSON* message = cJSON_GetObjectItem(err, "message");
             if (cJSON_IsString(message) && message->valuestring[0] != '\0') {
                 setup_error = message->valuestring;
-                if (setup_error.size() > 72) {
-                    setup_error.resize(72);
+                if (setup_error.size() > 96) {
+                    setup_error.resize(96);
                 }
             } else {
                 setup_error = "Gemini rejected the session";
@@ -540,16 +698,50 @@ struct Client::Impl {
                 HandleMessage(rx, rx_len);
                 rx_len = 0;
             }
+        } else if (event == WEBSOCKET_EVENT_HEADER_RECEIVED && data && data->data_ptr) {
+            std::string line(data->data_ptr, data->data_len);
+            ESP_LOGI(TAG, "ws header: %s", Truncate(line, 120).c_str());
+            if (line.rfind("HTTP/", 0) == 0) {
+                http_line = line;
+                int code = 0;
+                if (sscanf(line.c_str(), "HTTP/%*s %d", &code) == 1) {
+                    http_status = code;
+                }
+            }
+        } else if (event == WEBSOCKET_EVENT_CLOSED && data) {
+            close_code = data->close_status_code;
+            close_reason.clear();
+            if (data->data_ptr && data->data_len > 2) {
+                close_reason.assign(data->data_ptr + 2, data->data_len - 2);
+            }
+            ESP_LOGW(TAG, "ws closed code=%d reason=%s", close_code, close_reason.c_str());
         } else if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_ERROR) {
             bool was_open = owner->session_open_.load();
             setup_done.store(false);
             owner->session_open_.store(false);
+            if (data) {
+                if (event == WEBSOCKET_EVENT_ERROR) {
+                    last_ws_error = *data;
+                    have_ws_error = true;
+                }
+                if (data->close_status_code != 0) {
+                    close_code = data->close_status_code;
+                }
+                if (data->error_handle.esp_ws_handshake_status_code > 0) {
+                    http_status = data->error_handle.esp_ws_handshake_status_code;
+                }
+            }
+            connect_error = DescribeWsFailure(have_ws_error ? &last_ws_error : data, close_code,
+                                              close_reason, http_status, http_line);
+            ESP_LOGE(TAG, "ws %s: %s", event == WEBSOCKET_EVENT_ERROR ? "error" : "disconnect",
+                     connect_error.c_str());
             xEventGroupSetBits(events, kSetupFailBit);
             // A close during connect is reported by OpenSocket with a specific
             // hint. Only an established session gets the link-lost face.
             if (!closing.load() && was_open && owner->state_.load() != State::kError) {
-                ESP_LOGW(TAG, "socket closed");
-                owner->last_error_ = "Gemini link lost. Tap to retry";
+                ESP_LOGW(TAG, "socket closed code=%d reason=%s", close_code, close_reason.c_str());
+                owner->last_error_ = connect_error.empty() ? "Gemini link lost. Tap to retry"
+                                                           : connect_error;
                 SetState(State::kError);
                 if (callbacks.on_error) {
                     callbacks.on_error(owner->last_error_);
@@ -613,6 +805,13 @@ struct Client::Impl {
         }
         rx_len = 0;
         setup_error.clear();
+        connect_error.clear();
+        close_reason.clear();
+        http_line.clear();
+        close_code = 0;
+        http_status = 0;
+        have_ws_error = false;
+        last_ws_error = {};
         xEventGroupClearBits(events, kSetupDoneBit | kSetupFailBit);
         SetState(State::kConnecting);
 
@@ -624,12 +823,20 @@ struct Client::Impl {
             Fail("No memory for Gemini receive buffer");
             return false;
         }
+        if (!WaitForClock(8000)) {
+            Fail("clock not synced, TLS cannot check certs");
+            return false;
+        }
 
-        // Documented auth is the key query parameter. The URI is never logged.
-        std::string uri = std::string(kEndpoint) + "?key=" + config.api_key;
+        // AQ. authorization keys are rejected in ?key=. Send the key in the
+        // x-goog-api-key header. Any key format is accepted. The header is
+        // never logged. Classic AIza keys also work with this header.
+        std::string uri = kEndpoint;
+        std::string auth_header = "x-goog-api-key: " + config.api_key + "\r\n";
 
         esp_websocket_client_config_t ws_cfg = {};
         ws_cfg.uri = uri.c_str();
+        ws_cfg.headers = auth_header.c_str();
         ws_cfg.buffer_size = 8192;
         ws_cfg.task_stack = 12288;
         ws_cfg.network_timeout_ms = 10000;
@@ -643,13 +850,13 @@ struct Client::Impl {
 
         ws = esp_websocket_client_init(&ws_cfg);
         // Wipe the local copy; the client keeps its own.
-        uri.assign(uri.size(), '\0');
+        auth_header.assign(auth_header.size(), '\0');
         if (ws == nullptr) {
             Fail("websocket init failed");
             return false;
         }
         esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, &Impl::WsHandler, this);
-        ESP_LOGI(TAG, "connecting to Gemini Live");
+        ESP_LOGI(TAG, "connecting to Gemini Live %s", kEndpoint);
         if (esp_websocket_client_start(ws) != ESP_OK) {
             DestroySocketLocked();
             Fail("websocket start failed");
@@ -682,7 +889,22 @@ struct Client::Impl {
                 return false;
             }
             NoteConnectFailure();
-            Fail("could not reach Gemini Live");
+            std::string detail = connect_error;
+            if (detail.empty() || detail == "could not reach Gemini Live") {
+                std::string http = FetchGeminiErrorBody(config.api_key);
+                if (!http.empty()) {
+                    detail = http;
+                }
+            } else if (http_status >= 400) {
+                std::string http = FetchGeminiErrorBody(config.api_key);
+                if (!http.empty()) {
+                    detail = http;
+                }
+            }
+            if (detail.empty()) {
+                detail = "could not reach Gemini Live";
+            }
+            Fail(detail);
             return false;
         }
 
@@ -1023,6 +1245,177 @@ void Client::InjectText(const std::string& text) {
     cJSON_AddStringToObject(cJSON_AddObjectToObject(root, "realtimeInput"), "text", text.c_str());
     impl_->SendRaw(JsonEscapeFree(root));
     impl_->SetState(State::kThinking);
+}
+
+namespace {
+
+struct ProbeState {
+    EventGroupHandle_t events = nullptr;
+    std::string rx;
+    std::string error;
+    std::string close_reason;
+    std::string http_line;
+    int close_code = 0;
+    int http_status = 0;
+    bool setup_ok = false;
+    bool have_ws_error = false;
+    esp_websocket_event_data_t last_ws_error = {};
+};
+
+constexpr EventBits_t kProbeDone = BIT0;
+constexpr EventBits_t kProbeFail = BIT1;
+
+void ProbeHandler(void* arg, esp_event_base_t, int32_t event_id, void* event_data) {
+    auto* st = static_cast<ProbeState*>(arg);
+    auto event = static_cast<esp_websocket_event_id_t>(event_id);
+    auto* data = static_cast<esp_websocket_event_data_t*>(event_data);
+    if (event == WEBSOCKET_EVENT_DATA && data && data->data_ptr && data->op_code != 0x08) {
+        if (data->payload_offset == 0 && data->op_code != 0x00) {
+            st->rx.clear();
+        }
+        st->rx.append(data->data_ptr, data->data_len);
+        bool finished = data->fin && (data->payload_offset + data->data_len >= data->payload_len);
+        if (finished) {
+            cJSON* root = cJSON_Parse(st->rx.c_str());
+            if (root) {
+                if (cJSON_GetObjectItem(root, "setupComplete")) {
+                    st->setup_ok = true;
+                    xEventGroupSetBits(st->events, kProbeDone);
+                }
+                if (const cJSON* err = cJSON_GetObjectItem(root, "error")) {
+                    const cJSON* message = cJSON_GetObjectItem(err, "message");
+                    st->error = cJSON_IsString(message) ? message->valuestring : "Gemini rejected the session";
+                    xEventGroupSetBits(st->events, kProbeFail);
+                }
+                cJSON_Delete(root);
+            }
+            st->rx.clear();
+        }
+    } else if (event == WEBSOCKET_EVENT_HEADER_RECEIVED && data && data->data_ptr) {
+        std::string line(data->data_ptr, data->data_len);
+        ESP_LOGI(TAG, "probe header: %s", Truncate(line, 120).c_str());
+        if (line.rfind("HTTP/", 0) == 0) {
+            st->http_line = line;
+            int code = 0;
+            if (sscanf(line.c_str(), "HTTP/%*s %d", &code) == 1) {
+                st->http_status = code;
+            }
+        }
+    } else if (event == WEBSOCKET_EVENT_CLOSED && data) {
+        st->close_code = data->close_status_code;
+        if (data->data_ptr && data->data_len > 2) {
+            st->close_reason.assign(data->data_ptr + 2, data->data_len - 2);
+        }
+        ESP_LOGW(TAG, "probe closed code=%d reason=%s", st->close_code, st->close_reason.c_str());
+    } else if (event == WEBSOCKET_EVENT_ERROR || event == WEBSOCKET_EVENT_DISCONNECTED) {
+        if (data && event == WEBSOCKET_EVENT_ERROR) {
+            st->last_ws_error = *data;
+            st->have_ws_error = true;
+            if (data->error_handle.esp_ws_handshake_status_code > 0) {
+                st->http_status = data->error_handle.esp_ws_handshake_status_code;
+            }
+            if (data->close_status_code != 0) {
+                st->close_code = data->close_status_code;
+            }
+        }
+        if (!st->setup_ok) {
+            st->error = DescribeWsFailure(st->have_ws_error ? &st->last_ws_error : data, st->close_code,
+                                          st->close_reason, st->http_status, st->http_line);
+            xEventGroupSetBits(st->events, kProbeFail);
+        }
+    }
+}
+
+}  // namespace
+
+std::string ProbeLiveSocket(const std::string& api_key, const std::string& model) {
+    if (api_key.empty()) {
+        return "No Gemini key is saved.";
+    }
+    if (!WaitForClock(8000)) {
+        return "clock not synced, TLS cannot check certs";
+    }
+    ProbeState st;
+    st.events = xEventGroupCreate();
+    if (st.events == nullptr) {
+        return "Could not start the Live socket check.";
+    }
+    std::string auth_header = "x-goog-api-key: " + api_key + "\r\n";
+    esp_websocket_client_config_t ws_cfg = {};
+    ws_cfg.uri = kEndpoint;
+    ws_cfg.headers = auth_header.c_str();
+    ws_cfg.buffer_size = 4096;
+    ws_cfg.task_stack = 8192;
+    ws_cfg.network_timeout_ms = 10000;
+    ws_cfg.disable_auto_reconnect = true;
+    ws_cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    esp_websocket_client_handle_t ws = esp_websocket_client_init(&ws_cfg);
+    auth_header.assign(auth_header.size(), '\0');
+    if (ws == nullptr) {
+        vEventGroupDelete(st.events);
+        return "websocket init failed";
+    }
+    esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, &ProbeHandler, &st);
+    ESP_LOGI(TAG, "probe Live socket %s", kEndpoint);
+    if (esp_websocket_client_start(ws) != ESP_OK) {
+        esp_websocket_client_destroy(ws);
+        vEventGroupDelete(st.events);
+        return "websocket start failed";
+    }
+    bool connected = false;
+    for (int i = 0; i < 80; ++i) {
+        if (esp_websocket_client_is_connected(ws)) {
+            connected = true;
+            break;
+        }
+        if (xEventGroupGetBits(st.events) & kProbeFail) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (!connected) {
+        std::string detail = st.error;
+        esp_websocket_client_stop(ws);
+        esp_websocket_client_destroy(ws);
+        vEventGroupDelete(st.events);
+        if (detail.empty() || st.http_status >= 400) {
+            std::string http = FetchGeminiErrorBody(api_key);
+            if (!http.empty()) {
+                detail = http;
+            }
+        }
+        return detail.empty() ? "Live socket failed" : detail;
+    }
+
+    std::string model_id = model.empty() ? "gemini-live-1" : model;
+    if (model_id.rfind("models/", 0) != 0) {
+        model_id = "models/" + model_id;
+    }
+    std::string setup = std::string("{\"setup\":{\"model\":\"") + model_id +
+                        "\",\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]}}}";
+    ESP_LOGI(TAG, "probe setup model %s", model_id.c_str());
+    if (esp_websocket_client_send_text(ws, setup.c_str(), setup.size(), pdMS_TO_TICKS(4000)) < 0) {
+        esp_websocket_client_stop(ws);
+        esp_websocket_client_destroy(ws);
+        vEventGroupDelete(st.events);
+        return "Live socket setup send failed";
+    }
+    EventBits_t bits = xEventGroupWaitBits(st.events, kProbeDone | kProbeFail, pdTRUE, pdFALSE,
+                                           pdMS_TO_TICKS(10000));
+    std::string result;
+    if (bits & kProbeDone) {
+        result.clear();
+    } else if (!st.error.empty()) {
+        result = st.error;
+    } else if (st.close_code != 0) {
+        result = DescribeWsFailure(nullptr, st.close_code, st.close_reason, st.http_status, st.http_line);
+    } else {
+        result = "Live socket timed out";
+    }
+    esp_websocket_client_stop(ws);
+    esp_websocket_client_destroy(ws);
+    vEventGroupDelete(st.events);
+    return result;
 }
 
 }  // namespace gemini_live

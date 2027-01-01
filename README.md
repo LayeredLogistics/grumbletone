@@ -87,7 +87,7 @@ The first install of this dual-OTA layout needs that full merged image. Later up
 1. After flashing, the screen shows `SETUP` and an open access point named `Grumbletone-XXXX`.
 2. Join that network from a phone or laptop.
 3. Android should open the sign-in page by itself. If it does not, open `http://192.168.4.1`.
-4. Pick a 2.4 GHz network from the list, or type the name. The key fields are plain text, with Show/Hide, so a pasted key can be checked. Leave a field blank to keep the value already stored. Save, then confirm the masked first 4 and last 4 characters and the length. Test checks the Gemini key once Wi-Fi is up. Reboot when the masks look right. The model field can stay `gemini-live-1`.
+4. Pick a 2.4 GHz network from the list, or type the name. The key fields are plain text, with Show/Hide, so a pasted key can be checked. Leave a field blank to keep the value already stored. Save, then confirm the masked first 4 and last 4 characters and the length. Test checks the Gemini key, the model id, and the Live socket once Wi-Fi is up, and reports `key OK`, `model OK`, and `Live socket OK` or the HTTP or socket error. Reboot when the masks look right. The model field can stay `gemini-live-1`. Classic `AIza` keys and newer `AQ.` authorization keys are both accepted.
 5. Drive client id and secret are optional. Leave them blank if you are not using Drive.
 6. Quiet hours default to 22 and 7.
 7. Save. The device reboots, plays a short boot chime, and joins Wi-Fi.
@@ -163,7 +163,7 @@ A missing Wi-Fi name or API key opens the setup portal. It does not reboot in a 
 
 Open the native USB serial port. The console is USB Serial/JTAG, so ESPWebTool and a normal terminal both see the app logs. A status line prints every 5 seconds with the Wi-Fi mode, AP address, DHCP clients, web server, station state, last disconnect reason, and free heap. If USB is plugged in at boot, the firmware waits 2 seconds so a terminal can attach. The menu has API KEY, which shows the masked secrets, and RESTART. Look for `wifi` join lines, `STA_DISCONNECTED reason=`, and `audio_hw` codec and amp-enable lines.
 
-A failed Gemini connection, a rejected key, or a dropped link shows the popped-tube error face and a short hint. Tap the right button to try again.
+A failed Gemini connection, a rejected key, or a dropped link shows the popped-tube error face, a tube-pop sound, and the real failure: DNS, TLS, HTTP status with Google's message, or the websocket close code and reason. The same text is on the setup page. Tap the right button to try again. Local sounds do not need a Gemini session: boot chime, button clicks, error tube-pop, and idle tuning crackle.
 
 This build was compiled and previewed on a host. It has not been run on the AIPI Lite. On first boot, check that the picture is upright, both buttons work, and the speaker and mic both work. The panel init follows xiaozhi's ST7789 setup. If the screen is noise, that init is the first thing to revisit.
 
