@@ -1,5 +1,7 @@
 #include "gemini_live/gemini_live.h"
 
+#include <sdkconfig.h>
+
 #include <cJSON.h>
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
@@ -18,6 +20,7 @@
 #include <lwip/netdb.h>
 #include <lwip/sockets.h>
 #include <mbedtls/base64.h>
+#include <mbedtls/error.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509.h>
 
@@ -222,10 +225,16 @@ bool BundleHas(const char* needle) {
 }
 
 void LogCertBundle() {
-    ESP_LOGI(TAG, "cert bundle GTS R1=%d R2=%d R3=%d R4=%d GlobalSign R4=%d",
+    ESP_LOGI(TAG, "cert bundle GTS R1=%d R2=%d R3=%d R4=%d GlobalSign R4=%d cross_signed=%d",
              BundleHas("GTS Root R1") ? 1 : 0, BundleHas("GTS Root R2") ? 1 : 0,
              BundleHas("GTS Root R3") ? 1 : 0, BundleHas("GTS Root R4") ? 1 : 0,
-             BundleHas("GlobalSign ECC Root CA - R4") ? 1 : 0);
+             BundleHas("GlobalSign ECC Root CA - R4") ? 1 : 0,
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY
+             1
+#else
+             0
+#endif
+    );
 }
 
 bool ResolveGemini(std::string* ip_out, std::string* err_out) {
@@ -317,7 +326,7 @@ std::string TlsGemini() {
         if (esp_tls_get_error_handle(tls, &handle) == ESP_OK && handle != nullptr) {
             last = esp_tls_get_and_clear_last_error(handle, &stack, &flags);
         }
-        char buf[160];
+        char buf[220];
         if (CertFlagsPlausible(flags)) {
             snprintf(buf, sizeof(buf), "TLS cert %s %s unix=%ld", DescribeCertFlags(flags).c_str(),
                      (flags & (MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE))
@@ -329,8 +338,10 @@ std::string TlsGemini() {
         } else if (last == ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST) {
             snprintf(buf, sizeof(buf), "TCP fail TLS connect errno=%d", errno);
         } else {
-            snprintf(buf, sizeof(buf), "TLS fail %s mbedtls=-0x%x unix=%ld", esp_err_to_name(last),
-                     stack < 0 ? -stack : stack, static_cast<long>(time(nullptr)));
+            char why[96] = {};
+            mbedtls_strerror(stack, why, sizeof(why));
+            snprintf(buf, sizeof(buf), "TLS fail mbedtls=-0x%x %s unix=%ld",
+                     stack < 0 ? -stack : stack, why, static_cast<long>(time(nullptr)));
         }
         err = buf;
         ESP_LOGE(TAG, "%s stack=%d flags=0x%x", err.c_str(), stack, flags);
@@ -345,7 +356,7 @@ std::string TlsGemini() {
 std::string DescribeWsFailure(esp_websocket_event_data_t* data, int close_code,
                               const std::string& close_reason, int http_status,
                               const std::string& http_line) {
-    char buf[160];
+    char buf[220];
     if (data) {
         const auto& err = data->error_handle;
         ESP_LOGE(TAG,
@@ -364,7 +375,12 @@ std::string DescribeWsFailure(esp_websocket_event_data_t* data, int close_code,
         }
         if (err.error_type == WEBSOCKET_ERROR_TYPE_TCP_TRANSPORT ||
             err.esp_tls_last_esp_err == ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED) {
-            snprintf(buf, sizeof(buf), "TLS failed %s", esp_err_to_name(err.esp_tls_last_esp_err));
+            char why[96] = {};
+            if (err.esp_tls_stack_err != 0) {
+                mbedtls_strerror(err.esp_tls_stack_err, why, sizeof(why));
+            }
+            snprintf(buf, sizeof(buf), "TLS fail mbedtls=-0x%x %s",
+                     err.esp_tls_stack_err < 0 ? -err.esp_tls_stack_err : err.esp_tls_stack_err, why);
             return buf;
         }
         if (err.esp_ws_handshake_status_code > 0) {
