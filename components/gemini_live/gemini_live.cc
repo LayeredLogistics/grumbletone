@@ -6,29 +6,44 @@
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_tls.h>
 #include <esp_tls_errors.h>
 #include <esp_websocket_client.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
+#include <lwip/dns.h>
+#include <lwip/inet.h>
+#include <lwip/netdb.h>
+#include <lwip/sockets.h>
 #include <mbedtls/base64.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/x509.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <errno.h>
 #include <string>
 #include <vector>
 
 #define TAG "gemini_live"
 
+extern "C" const uint8_t _binary_x509_crt_bundle_start[];
+extern "C" const uint8_t _binary_x509_crt_bundle_end[];
+
 namespace gemini_live {
 namespace {
 
+constexpr const char* kGeminiHost = "generativelanguage.googleapis.com";
 constexpr const char* kEndpoint =
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+// Certificate date checks are on. 2026-01-01 is late enough that an unset
+// clock (near 1970) cannot pass, and a synced clock in 2026 or later can.
+constexpr time_t kClockReadyUnix = 1767225600;
 
 constexpr EventBits_t kSetupDoneBit = BIT0;
 constexpr EventBits_t kSetupFailBit = BIT1;
@@ -100,7 +115,15 @@ std::string GoogleJsonMessage(const std::string& body) {
 }
 
 bool ClockReady() {
-    return time(nullptr) >= 1700000000;
+    return time(nullptr) >= kClockReadyUnix;
+}
+
+std::string ClockLine() {
+    time_t now = time(nullptr);
+    char buf[72];
+    snprintf(buf, sizeof(buf), "unix=%ld %s", static_cast<long>(now),
+             now >= kClockReadyUnix ? "clock set" : "clock not set");
+    return buf;
 }
 
 bool WaitForClock(int timeout_ms) {
@@ -117,9 +140,206 @@ bool WaitForClock(int timeout_ms) {
             return true;
         }
     }
-    ESP_LOGE(TAG, "clock still %ld after %d ms; TLS cert check will fail",
+    ESP_LOGE(TAG, "SNTP timeout, clock still %ld after %d ms; TLS cert check will fail",
              static_cast<long>(time(nullptr)), timeout_ms);
     return ClockReady();
+}
+
+// Real mbedTLS verify flags are a small bitmask. A value with high bits set is
+// not a verify result. The websocket client can post ERROR before it copies
+// the TLS flags, and that leftover word has shown up as a DRAM address.
+bool CertFlagsPlausible(int flags) {
+    if (flags <= 0) {
+        return false;
+    }
+    constexpr uint32_t kKnown = MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_REVOKED |
+                                MBEDTLS_X509_BADCERT_CN_MISMATCH | MBEDTLS_X509_BADCERT_NOT_TRUSTED |
+                                MBEDTLS_X509_BADCERT_MISSING | MBEDTLS_X509_BADCERT_SKIP_VERIFY |
+                                MBEDTLS_X509_BADCERT_OTHER | MBEDTLS_X509_BADCERT_FUTURE |
+                                MBEDTLS_X509_BADCERT_KEY_USAGE | MBEDTLS_X509_BADCERT_EXT_KEY_USAGE |
+                                MBEDTLS_X509_BADCERT_NS_CERT_TYPE | MBEDTLS_X509_BADCERT_BAD_MD |
+                                MBEDTLS_X509_BADCERT_BAD_PK | MBEDTLS_X509_BADCERT_BAD_KEY;
+    return (static_cast<uint32_t>(flags) & ~kKnown) == 0;
+}
+
+std::string DescribeCertFlags(int flags) {
+    std::string names;
+    auto add = [&](int bit, const char* name) {
+        if (flags & bit) {
+            if (!names.empty()) {
+                names += ",";
+            }
+            names += name;
+        }
+    };
+    add(MBEDTLS_X509_BADCERT_EXPIRED, "EXPIRED");
+    add(MBEDTLS_X509_BADCERT_FUTURE, "FUTURE");
+    add(MBEDTLS_X509_BADCERT_NOT_TRUSTED, "NOT_TRUSTED");
+    add(MBEDTLS_X509_BADCERT_CN_MISMATCH, "CN_MISMATCH");
+    add(MBEDTLS_X509_BADCERT_REVOKED, "REVOKED");
+    add(MBEDTLS_X509_BADCERT_MISSING, "MISSING");
+    add(MBEDTLS_X509_BADCERT_BAD_MD, "BAD_MD");
+    add(MBEDTLS_X509_BADCERT_BAD_PK, "BAD_PK");
+    add(MBEDTLS_X509_BADCERT_BAD_KEY, "BAD_KEY");
+    add(MBEDTLS_X509_BADCERT_KEY_USAGE, "KEY_USAGE");
+    add(MBEDTLS_X509_BADCERT_EXT_KEY_USAGE, "EXT_KEY_USAGE");
+    if (names.empty()) {
+        names = "OTHER";
+    }
+    char buf[96];
+    snprintf(buf, sizeof(buf), "flags=0x%x %s", flags, names.c_str());
+    return buf;
+}
+
+std::string DnsServersText() {
+    char buf[96];
+    const ip_addr_t* a = dns_getserver(0);
+    const ip_addr_t* b = dns_getserver(1);
+    snprintf(buf, sizeof(buf), "dns0=%s dns1=%s", a ? ipaddr_ntoa(a) : "-", b ? ipaddr_ntoa(b) : "-");
+    return buf;
+}
+
+void LogHeap(const char* when) {
+    ESP_LOGI(TAG, "%s internal free=%u largest=%u psram free=%u", when,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+}
+
+bool BundleHas(const char* needle) {
+    const size_t n = strlen(needle);
+    const uint8_t* begin = _binary_x509_crt_bundle_start;
+    const uint8_t* end = _binary_x509_crt_bundle_end;
+    if (end <= begin || n == 0) {
+        return false;
+    }
+    for (const uint8_t* p = begin; p + n <= end; ++p) {
+        if (memcmp(p, needle, n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void LogCertBundle() {
+    ESP_LOGI(TAG, "cert bundle GTS R1=%d R2=%d R3=%d R4=%d GlobalSign R4=%d",
+             BundleHas("GTS Root R1") ? 1 : 0, BundleHas("GTS Root R2") ? 1 : 0,
+             BundleHas("GTS Root R3") ? 1 : 0, BundleHas("GTS Root R4") ? 1 : 0,
+             BundleHas("GlobalSign ECC Root CA - R4") ? 1 : 0);
+}
+
+bool ResolveGemini(std::string* ip_out, std::string* err_out) {
+    addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    int gai = getaddrinfo(kGeminiHost, "443", &hints, &res);
+    if (gai != 0 || res == nullptr) {
+        ESP_LOGW(TAG, "DNS %s failed eai=%d %s", kGeminiHost, gai, DnsServersText().c_str());
+        ip_addr_t google = {};
+        ip_addr_t cloudflare = {};
+        ipaddr_aton("8.8.8.8", &google);
+        ipaddr_aton("1.1.1.1", &cloudflare);
+        dns_setserver(0, &google);
+        dns_setserver(1, &cloudflare);
+        if (res) {
+            freeaddrinfo(res);
+            res = nullptr;
+        }
+        gai = getaddrinfo(kGeminiHost, "443", &hints, &res);
+    }
+    if (gai != 0 || res == nullptr || res->ai_addr == nullptr) {
+        char buf[140];
+        snprintf(buf, sizeof(buf), "DNS fail eai=%d %s", gai, DnsServersText().c_str());
+        *err_out = buf;
+        ESP_LOGE(TAG, "%s", err_out->c_str());
+        if (res) {
+            freeaddrinfo(res);
+        }
+        return false;
+    }
+    char ip[INET_ADDRSTRLEN] = {};
+    auto* addr = reinterpret_cast<sockaddr_in*>(res->ai_addr);
+    inet_ntoa_r(addr->sin_addr, ip, sizeof(ip));
+    *ip_out = ip;
+    ESP_LOGI(TAG, "DNS %s -> %s %s", kGeminiHost, ip, DnsServersText().c_str());
+    freeaddrinfo(res);
+    return true;
+}
+
+bool TcpGemini(const std::string& ip, std::string* err_out) {
+    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock < 0) {
+        *err_out = "TCP fail no socket";
+        return false;
+    }
+    timeval tv = {};
+    tv.tv_sec = 8;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(443);
+    inet_aton(ip.c_str(), &addr.sin_addr);
+    int rc = connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    int saved = errno;
+    close(sock);
+    if (rc != 0) {
+        char buf[80];
+        snprintf(buf, sizeof(buf), "TCP fail errno=%d %s", saved, ip.c_str());
+        *err_out = buf;
+        ESP_LOGE(TAG, "%s", err_out->c_str());
+        return false;
+    }
+    ESP_LOGI(TAG, "TCP %s:443 ok", ip.c_str());
+    return true;
+}
+
+std::string TlsGemini() {
+    LogHeap("TLS before");
+    LogCertBundle();
+    esp_tls_cfg_t cfg = {};
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.timeout_ms = 12000;
+    cfg.addr_family = ESP_TLS_AF_INET;
+    esp_tls_t* tls = esp_tls_init();
+    if (tls == nullptr) {
+        LogHeap("TLS after");
+        return "TLS fail no memory";
+    }
+    int rc = esp_tls_conn_new_sync(kGeminiHost, strlen(kGeminiHost), 443, &cfg, tls);
+    std::string err;
+    if (rc != 1) {
+        int stack = 0;
+        int flags = 0;
+        esp_tls_error_handle_t handle = nullptr;
+        esp_err_t last = ESP_FAIL;
+        if (esp_tls_get_error_handle(tls, &handle) == ESP_OK && handle != nullptr) {
+            last = esp_tls_get_and_clear_last_error(handle, &stack, &flags);
+        }
+        char buf[160];
+        if (CertFlagsPlausible(flags)) {
+            snprintf(buf, sizeof(buf), "TLS cert %s %s unix=%ld", DescribeCertFlags(flags).c_str(),
+                     (flags & (MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE))
+                         ? "clock"
+                         : "bundle",
+                     static_cast<long>(time(nullptr)));
+        } else if (last == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) {
+            snprintf(buf, sizeof(buf), "DNS fail TLS resolve %s", DnsServersText().c_str());
+        } else if (last == ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST) {
+            snprintf(buf, sizeof(buf), "TCP fail TLS connect errno=%d", errno);
+        } else {
+            snprintf(buf, sizeof(buf), "TLS fail %s mbedtls=-0x%x unix=%ld", esp_err_to_name(last),
+                     stack < 0 ? -stack : stack, static_cast<long>(time(nullptr)));
+        }
+        err = buf;
+        ESP_LOGE(TAG, "%s stack=%d flags=0x%x", err.c_str(), stack, flags);
+    } else {
+        ESP_LOGI(TAG, "TLS handshake ok unix=%ld", static_cast<long>(time(nullptr)));
+    }
+    esp_tls_conn_destroy(tls);
+    LogHeap("TLS after");
+    return err;
 }
 
 std::string DescribeWsFailure(esp_websocket_event_data_t* data, int close_code,
@@ -136,8 +356,10 @@ std::string DescribeWsFailure(esp_websocket_event_data_t* data, int close_code,
         if (err.esp_tls_last_esp_err == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) {
             return "DNS failed for Gemini";
         }
-        if (err.esp_tls_cert_verify_flags != 0) {
-            snprintf(buf, sizeof(buf), "TLS cert failed flags=0x%x", err.esp_tls_cert_verify_flags);
+        if (CertFlagsPlausible(err.esp_tls_cert_verify_flags)) {
+            snprintf(buf, sizeof(buf), "TLS cert %s unix=%ld",
+                     DescribeCertFlags(err.esp_tls_cert_verify_flags).c_str(),
+                     static_cast<long>(time(nullptr)));
             return buf;
         }
         if (err.error_type == WEBSOCKET_ERROR_TYPE_TCP_TRANSPORT ||
@@ -823,8 +1045,8 @@ struct Client::Impl {
             Fail("No memory for Gemini receive buffer");
             return false;
         }
-        if (!WaitForClock(8000)) {
-            Fail("clock not synced, TLS cannot check certs");
+        if (!WaitForClock(15000)) {
+            Fail(std::string("SNTP timeout, ") + ClockLine());
             return false;
         }
 
@@ -899,6 +1121,13 @@ struct Client::Impl {
                 std::string http = FetchGeminiErrorBody(config.api_key);
                 if (!http.empty()) {
                     detail = http;
+                }
+            }
+            if (detail.empty() || detail == "could not reach Gemini Live" ||
+                detail.find("TLS cert failed") != std::string::npos) {
+                std::string link = ProbeGeminiLink();
+                if (!link.empty()) {
+                    detail = link;
                 }
             }
             if (detail.empty()) {
@@ -1332,8 +1561,12 @@ std::string ProbeLiveSocket(const std::string& api_key, const std::string& model
     if (api_key.empty()) {
         return "No Gemini key is saved.";
     }
-    if (!WaitForClock(8000)) {
-        return "clock not synced, TLS cannot check certs";
+    if (!WaitForClock(15000)) {
+        return std::string("SNTP timeout, ") + ClockLine();
+    }
+    std::string link = ProbeGeminiLink();
+    if (!link.empty()) {
+        return link;
     }
     ProbeState st;
     st.events = xEventGroupCreate();
@@ -1415,7 +1648,33 @@ std::string ProbeLiveSocket(const std::string& api_key, const std::string& model
     esp_websocket_client_stop(ws);
     esp_websocket_client_destroy(ws);
     vEventGroupDelete(st.events);
+    if (!result.empty()) {
+        std::string again = ProbeGeminiLink();
+        if (!again.empty()) {
+            result = again;
+        }
+    }
     return result;
 }
+
+std::string ProbeGeminiLink() {
+    ESP_LOGI(TAG, "link probe %s", ClockLine().c_str());
+    if (!ClockReady()) {
+        std::string err = std::string("SNTP timeout, ") + ClockLine();
+        ESP_LOGE(TAG, "%s", err.c_str());
+        return err;
+    }
+    std::string ip;
+    std::string err;
+    if (!ResolveGemini(&ip, &err)) {
+        return err;
+    }
+    if (!TcpGemini(ip, &err)) {
+        return err;
+    }
+    return TlsGemini();
+}
+
+std::string ClockStatusLine() { return ClockLine(); }
 
 }  // namespace gemini_live

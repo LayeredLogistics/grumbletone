@@ -131,4 +131,13 @@ const char* StateName(State state);
 // socket and the model both worked. Does not log the key.
 std::string ProbeLiveSocket(const std::string& api_key, const std::string& model);
 
+// Resolves generativelanguage.googleapis.com, opens TCP 443, and finishes a
+// TLS handshake with the certificate bundle. Empty string means DNS, TCP, and
+// TLS all worked. The returned text names the step that failed. Does not send
+// the API key.
+std::string ProbeGeminiLink();
+
+// Unix time and whether it is late enough for certificate date checks.
+std::string ClockStatusLine();
+
 }  // namespace gemini_live

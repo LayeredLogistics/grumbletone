@@ -15,6 +15,7 @@
 #include <esp_netif.h>
 #include <esp_netif_sntp.h>
 #include <esp_heap_caps.h>
+#include <esp_sntp.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
@@ -22,6 +23,7 @@
 #include <freertos/event_groups.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <lwip/dns.h>
 #include <lwip/sockets.h>
 
 #include <unistd.h>
@@ -56,6 +58,10 @@ std::string ap_name;
 std::string status_text = "not connected";
 std::string gemini_status;
 bool clock_started = false;
+bool sntp_synced = false;
+ip_addr_t sta_dns_main = {};
+ip_addr_t sta_dns_backup = {};
+bool sta_dns_saved = false;
 int last_reason = 0;
 DeviceSettings pending;
 bool portal_saved = false;
@@ -188,6 +194,89 @@ void ScheduleReconnect() {
     }
 }
 
+void LogResolvers(const char* why) {
+    const ip_addr_t* a = dns_getserver(0);
+    const ip_addr_t* b = dns_getserver(1);
+    esp_netif_t* def = esp_netif_get_default_netif();
+    ESP_LOGI(TAG, "%s dns0=%s dns1=%s default=%s sta_saved=%d", why, a ? ipaddr_ntoa(a) : "-",
+             b ? ipaddr_ntoa(b) : "-", def ? esp_netif_get_desc(def) : "-", sta_dns_saved ? 1 : 0);
+}
+
+void SnapshotStaDns() {
+    const ip_addr_t* a = dns_getserver(0);
+    const ip_addr_t* b = dns_getserver(1);
+    if (a && !ip_addr_isany(a)) {
+        sta_dns_main = *a;
+        sta_dns_saved = true;
+    }
+    if (b && !ip_addr_isany(b)) {
+        sta_dns_backup = *b;
+    } else {
+        sta_dns_backup = {};
+    }
+    LogResolvers("STA DNS saved");
+}
+
+void RestoreStaDns() {
+    if (!sta_dns_saved) {
+        return;
+    }
+    dns_setserver(0, &sta_dns_main);
+    if (!ip_addr_isany(&sta_dns_backup)) {
+        dns_setserver(1, &sta_dns_backup);
+    }
+    LogResolvers("STA DNS restored");
+}
+
+void PreferStaRoute() {
+    if (sta_netif && connected) {
+        esp_netif_set_default_netif(sta_netif);
+    }
+}
+
+void PrepareUplink() {
+    PreferStaRoute();
+    RestoreStaDns();
+    LogResolvers("uplink ready");
+}
+
+void OfferApDns() {
+    if (ap_netif == nullptr) {
+        return;
+    }
+    // Tell phones on the setup AP to use 192.168.4.1. Setting DNS on the AP
+    // netif updates the DHCP offer only. It must not replace the STA resolver.
+    esp_netif_dhcps_stop(ap_netif);
+    uint8_t offer_dns = 0x02;  // OFFER_DNS
+    esp_err_t opt = esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
+                                           &offer_dns, sizeof(offer_dns));
+    esp_netif_dns_info_t dns = {};
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    dns.ip.u_addr.ip4.addr = ESP_IP4TOADDR(192, 168, 4, 1);
+    esp_err_t set = esp_netif_set_dns_info(ap_netif, ESP_NETIF_DNS_MAIN, &dns);
+    esp_err_t start = esp_netif_dhcps_start(ap_netif);
+    ESP_LOGI(TAG, "AP DHCP DNS offer %s set %s start %s", esp_err_to_name(opt), esp_err_to_name(set),
+             esp_err_to_name(start));
+    RestoreStaDns();
+    PreferStaRoute();
+}
+
+void StartClockService() {
+    if (clock_started) {
+        return;
+    }
+    setenv("TZ", "EST5EDT,M3.2.0,M11.1.0", 1);
+    tzset();
+    esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    sntp.sync_cb = [](struct timeval*) {
+        sntp_synced = true;
+        QuietNoteClockSynced();
+    };
+    esp_err_t err = esp_netif_sntp_init(&sntp);
+    ESP_LOGI(TAG, "SNTP start: %s", esp_err_to_name(err));
+    clock_started = (err == ESP_OK || err == ESP_ERR_INVALID_STATE);
+}
+
 void OnWifi(void*, esp_event_base_t base, int32_t id, void* data) {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         sta_started = true;
@@ -221,6 +310,9 @@ void OnWifi(void*, esp_event_base_t base, int32_t id, void* data) {
         }
         auto* event = static_cast<ip_event_got_ip_t*>(data);
         ESP_LOGI(TAG, "got ip " IPSTR, IP2STR(&event->ip_info.ip));
+        SnapshotStaDns();
+        PreferStaRoute();
+        StartClockService();
         ApplyTxPower();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
         connected = false;
@@ -523,6 +615,7 @@ void EnsureApNetwork() {
     esp_netif_get_ip_info(ap_netif, &info);
     ESP_LOGI(TAG, "setup AP %s address " IPSTR " gw " IPSTR " dhcp %d", ap_name.c_str(), IP2STR(&info.ip),
              IP2STR(&info.gw), static_cast<int>(dhcp));
+    OfferApDns();
 }
 
 std::vector<ScanHit> CachedScan() {
@@ -750,6 +843,7 @@ esp_err_t SavePost(httpd_req_t* req) {
 
 bool BringStaUpForTest() {
     if (connected) {
+        PrepareUplink();
         return true;
     }
     DeviceSettings use = pending.wifi_ssid.empty() ? LoadSettings() : pending;
@@ -782,7 +876,11 @@ bool BringStaUpForTest() {
     }
     EventBits_t bits = xEventGroupWaitBits(wifi_events, kGotIpBit, pdFALSE, pdFALSE, pdMS_TO_TICKS(15000));
     sta_reconnect = http_server == nullptr;
-    return (bits & kGotIpBit) != 0;
+    bool ok = (bits & kGotIpBit) != 0;
+    if (ok) {
+        PrepareUplink();
+    }
+    return ok;
 }
 
 std::string CheckGeminiKey(const std::string& api_key) {
@@ -792,8 +890,25 @@ std::string CheckGeminiKey(const std::string& api_key) {
     if (!BringStaUpForTest()) {
         return std::string("Wi-Fi is not up. ") + status_text;
     }
-    if (!WifiEnsureClock(8000)) {
-        return "clock not synced, TLS cannot check certs";
+    PrepareUplink();
+    std::string clock = gemini_live::ClockStatusLine();
+    if (!WifiEnsureClock(15000)) {
+        char buf[120];
+        snprintf(buf, sizeof(buf), "SNTP timeout, %s. TLS cannot check certs.",
+                 gemini_live::ClockStatusLine().c_str());
+        gemini_status = buf;
+        ESP_LOGE(TAG, "%s", buf);
+        return buf;
+    }
+    clock = std::string("SNTP ") + (sntp_synced ? "synced, " : "time set, ") +
+            gemini_live::ClockStatusLine();
+    ESP_LOGI(TAG, "%s", clock.c_str());
+    std::string link = gemini_live::ProbeGeminiLink();
+    if (!link.empty()) {
+        std::string report = clock + "\n" + link;
+        gemini_status = report;
+        ESP_LOGE(TAG, "Gemini test: %s", report.c_str());
+        return report;
     }
 
     auto http_get = [&](const std::string& url, int* status_out, std::string* body_out) -> std::string {
@@ -809,12 +924,22 @@ std::string CheckGeminiKey(const std::string& api_key) {
         esp_http_client_set_header(client, "x-goog-api-key", api_key.c_str());
         esp_err_t err = esp_http_client_open(client, 0);
         if (err != ESP_OK) {
+            int tls_code = 0;
+            int tls_flags = 0;
+            esp_http_client_get_and_clear_last_tls_error(client, &tls_code, &tls_flags);
+            int sock_errno = esp_http_client_get_errno(client);
             esp_http_client_cleanup(client);
-            ESP_LOGW(TAG, "Gemini HTTP open failed: %s", esp_err_to_name(err));
-            if (err == ESP_ERR_HTTP_CONNECT) {
-                return "DNS or TLS failed talking to Gemini.";
+            ESP_LOGW(TAG, "Gemini HTTP open failed: %s tls=-0x%x flags=0x%x errno=%d unix=%ld",
+                     esp_err_to_name(err), tls_code < 0 ? -tls_code : tls_code, tls_flags, sock_errno,
+                     static_cast<long>(time(nullptr)));
+            std::string link = gemini_live::ProbeGeminiLink();
+            if (!link.empty()) {
+                return link;
             }
-            return std::string("Gemini HTTP open failed: ") + esp_err_to_name(err);
+            char buf[120];
+            snprintf(buf, sizeof(buf), "HTTP open %s tls=-0x%x flags=0x%x errno=%d",
+                     esp_err_to_name(err), tls_code < 0 ? -tls_code : tls_code, tls_flags, sock_errno);
+            return buf;
         }
         esp_http_client_fetch_headers(client);
         int status = esp_http_client_get_status_code(client);
@@ -872,7 +997,7 @@ std::string CheckGeminiKey(const std::string& api_key) {
         gemini_status = report;
         return report;
     }
-    report = "key OK";
+    report = clock + "\nlink OK\nkey OK";
 
     std::string model = pending.model.empty() ? LoadSettings().model : pending.model;
     if (model.empty()) {
@@ -944,7 +1069,7 @@ std::string RunKeyTest(const std::string& key) {
         return "Could not start the key check.";
     }
     std::string result = "The key check timed out.";
-    if (xSemaphoreTake(job.done, pdMS_TO_TICKS(70000)) == pdTRUE) {
+    if (xSemaphoreTake(job.done, pdMS_TO_TICKS(110000)) == pdTRUE) {
         result = job.result;
         vSemaphoreDelete(job.done);
         job.done = nullptr;
@@ -974,7 +1099,10 @@ esp_err_t TestPost(httpd_req_t* req) {
         "<style>body{font-family:sans-serif;background:#1a120c;color:#f0d2a0;margin:16px}"
         "a{color:#9ddea0} .mask{font-family:monospace;padding:8px;background:#2a1c12}</style></head><body>"
         "<h1>Key test</h1><div class=mask>" +
-        HtmlEscape(MaskSecret(key)) + "</div><p>";
+        HtmlEscape(MaskSecret(key)) + "</div><p>" +
+        HtmlEscape(std::string(sntp_synced ? "SNTP synced. " : "SNTP not synced. ") +
+                   gemini_live::ClockStatusLine()) +
+        "</p><p>";
     std::string html_result = HtmlEscape(result);
     for (size_t i = 0; i < html_result.size(); ++i) {
         if (html_result[i] == '\n') {
@@ -1011,11 +1139,13 @@ void StatusTask(void*) {
             clients = list.num;
         }
         ESP_LOGI(TAG,
-                 "st mode=%d ap=" IPSTR " clients=%d httpd=%d sta=%d reason=%d %s internal=%u largest=%u",
+                 "st mode=%d ap=" IPSTR " clients=%d httpd=%d sta=%d reason=%d %s unix=%ld sntp=%d internal=%u largest=%u",
                  static_cast<int>(mode), IP2STR(&ap_ip.ip), clients, http_server ? 1 : 0,
-                 connected ? 1 : 0, last_reason, status_text.c_str(),
+                 connected ? 1 : 0, last_reason, status_text.c_str(), static_cast<long>(time(nullptr)),
+                 sntp_synced ? 1 : 0,
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        LogResolvers("status");
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
@@ -1040,20 +1170,26 @@ void DnsTask(void*) {
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(53);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(ESP_IP4TOADDR(192, 168, 4, 1));
     if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         ESP_LOGE(TAG, "captive DNS bind failed");
         close(sock);
         vTaskDelete(nullptr);
         return;
     }
-    ESP_LOGI(TAG, "captive DNS up, every name answers 192.168.4.1");
+    ESP_LOGI(TAG, "captive DNS up on 192.168.4.1 only");
     uint8_t buf[512];
     while (true) {
         sockaddr_in from = {};
         socklen_t fromlen = sizeof(from);
         int n = recvfrom(sock, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &fromlen);
         if (n < 12) {
+            continue;
+        }
+        // Answer only phones on the setup subnet. The radio's own lookups must
+        // never be rewritten to 192.168.4.1.
+        uint32_t src = ntohl(from.sin_addr.s_addr);
+        if ((src & 0xFFFFFF00u) != 0xC0A80400u || src == 0xC0A80401u) {
             continue;
         }
         // Walk the question name so AAAA queries are not answered with an IPv4 record.
@@ -1132,27 +1268,29 @@ std::string WifiTestGeminiKey(const std::string& api_key) { return RunKeyTest(St
 void WifiNoteGeminiStatus(const std::string& text) { gemini_status = text; }
 
 bool WifiEnsureClock(int timeout_ms) {
-    if (!clock_started) {
-        setenv("TZ", "EST5EDT,M3.2.0,M11.1.0", 1);
-        tzset();
-        esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-        sntp.sync_cb = [](struct timeval*) { QuietNoteClockSynced(); };
-        esp_err_t err = esp_netif_sntp_init(&sntp);
-        ESP_LOGI(TAG, "SNTP start: %s", esp_err_to_name(err));
-        clock_started = (err == ESP_OK || err == ESP_ERR_INVALID_STATE);
-    }
-    if (time(nullptr) >= 1700000000) {
+    PrepareUplink();
+    StartClockService();
+    if (time(nullptr) >= 1767225600) {
+        sntp_synced = true;
         QuietNoteClockSynced();
+        ESP_LOGI(TAG, "clock ready unix=%ld", static_cast<long>(time(nullptr)));
         return true;
     }
     ESP_LOGI(TAG, "waiting for SNTP, unix=%ld", static_cast<long>(time(nullptr)));
     esp_netif_sntp_sync_wait(pdMS_TO_TICKS(timeout_ms));
-    bool ok = time(nullptr) >= 1700000000;
+    if (time(nullptr) < 1767225600) {
+        ESP_LOGW(TAG, "SNTP pool.ntp.org timed out, trying 216.239.35.0");
+        esp_sntp_setservername(0, "216.239.35.0");
+        esp_sntp_restart();
+        esp_netif_sntp_sync_wait(pdMS_TO_TICKS(timeout_ms));
+    }
+    bool ok = time(nullptr) >= 1767225600;
     if (ok) {
+        sntp_synced = true;
         QuietNoteClockSynced();
         ESP_LOGI(TAG, "clock synced unix=%ld", static_cast<long>(time(nullptr)));
     } else {
-        ESP_LOGW(TAG, "clock still unsynced unix=%ld", static_cast<long>(time(nullptr)));
+        ESP_LOGE(TAG, "SNTP timeout, clock still unix=%ld", static_cast<long>(time(nullptr)));
     }
     return ok;
 }

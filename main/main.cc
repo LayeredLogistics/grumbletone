@@ -1151,7 +1151,7 @@ extern "C" void app_main(void) {
         WifiStartSetupPortal(g_settings);
     }
 
-    WifiEnsureClock(8000);
+    WifiEnsureClock(15000);
     NotebooksPurgeExpired();
 
     gemini_live::Config cfg;

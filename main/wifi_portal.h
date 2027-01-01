@@ -17,7 +17,7 @@ bool WifiIsConnected();
 std::string WifiStatusText();
 // Prints mode, AP, DHCP, httpd, STA, and heap every 5 s.
 void WifiStartStatusLog();
-// Starts SNTP once and waits until the clock is past 2023, or timeout.
+// Starts SNTP once and waits until the clock is in 2026 or later, or timeout.
 bool WifiEnsureClock(int timeout_ms);
 void WifiNoteGeminiStatus(const std::string& text);
 // Checks the key, the saved model, and the Live socket. Does not log the key.
