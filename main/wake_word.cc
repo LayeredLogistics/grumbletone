@@ -26,6 +26,9 @@ const char* phrase = "Hi ESP";
 }  // namespace
 
 bool WakeWordInit() {
+    if (model_data != nullptr && wakenet != nullptr) {
+        return true;
+    }
     models = esp_srmodel_init("model");
     if (models == nullptr) {
         ESP_LOGW(TAG, "wake model partition missing");

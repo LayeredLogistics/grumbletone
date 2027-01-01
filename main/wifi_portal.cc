@@ -9,6 +9,7 @@
 #include <esp_log.h>
 #include <esp_mac.h>
 #include <esp_netif.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
@@ -911,10 +912,11 @@ void StatusTask(void*) {
             clients = list.num;
         }
         ESP_LOGI(TAG,
-                 "st mode=%d ap=" IPSTR " clients=%d httpd=%d sta=%d reason=%d %s heap=%u",
+                 "st mode=%d ap=" IPSTR " clients=%d httpd=%d sta=%d reason=%d %s internal=%u largest=%u",
                  static_cast<int>(mode), IP2STR(&ap_ip.ip), clients, http_server ? 1 : 0,
                  connected ? 1 : 0, last_reason, status_text.c_str(),
-                 static_cast<unsigned>(esp_get_free_heap_size()));
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
@@ -1112,6 +1114,9 @@ void WifiStartSetupPortal(const DeviceSettings& current) {
     ap.ap.max_connection = 4;
     ap.ap.authmode = WIFI_AUTH_OPEN;
 
+    ESP_LOGI(TAG, "before AP internal free=%u largest=%u",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
     // APSTA keeps the setup network up while the station scans for 2.4 GHz SSIDs.
     if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK || esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK ||
         esp_wifi_start() != ESP_OK) {

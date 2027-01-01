@@ -23,6 +23,7 @@ namespace {
 esp_lcd_panel_handle_t panel = nullptr;
 uint16_t* fb = nullptr;
 uint16_t* tx = nullptr;
+constexpr int kStripRows = 16;
 SemaphoreHandle_t draw_mu = nullptr;
 int gap_x = 0;
 int gap_y = 0;
@@ -153,8 +154,10 @@ bool DisplayInit() {
 
     fb = static_cast<uint16_t*>(
         heap_caps_malloc(DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    // SPI needs a DMA-capable bounce buffer. A 16-row strip stays in internal RAM;
+    // the full frame stays in PSRAM.
     tx = static_cast<uint16_t*>(
-        heap_caps_malloc(DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t), MALLOC_CAP_DMA));
+        heap_caps_malloc(DISPLAY_WIDTH * kStripRows * sizeof(uint16_t), MALLOC_CAP_DMA));
     if (fb == nullptr || tx == nullptr) {
         ESP_LOGE(TAG, "framebuffer alloc failed");
         panel = nullptr;
@@ -207,13 +210,19 @@ void DisplayFlush() {
         Unlock();
         return;
     }
-    // SPI panels want the high byte first.
-    for (int i = 0; i < DISPLAY_WIDTH * DISPLAY_HEIGHT; ++i) {
-        uint16_t c = fb[i];
-        tx[i] = static_cast<uint16_t>((c << 8) | (c >> 8));
+    // SPI panels want the high byte first. Send 16-row strips from the DMA buffer.
+    for (int y = 0; y < DISPLAY_HEIGHT; y += kStripRows) {
+        int rows = DISPLAY_HEIGHT - y;
+        if (rows > kStripRows) {
+            rows = kStripRows;
+        }
+        for (int i = 0; i < DISPLAY_WIDTH * rows; ++i) {
+            uint16_t c = fb[y * DISPLAY_WIDTH + i];
+            tx[i] = static_cast<uint16_t>((c << 8) | (c >> 8));
+        }
+        // Exclusive end coordinates.
+        esp_lcd_panel_draw_bitmap(panel, 0, y, DISPLAY_WIDTH, y + rows, tx);
     }
-    // Exclusive end coordinates: a 128x128 frame is the window [0,128) x [0,128).
-    esp_lcd_panel_draw_bitmap(panel, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, tx);
     Unlock();
 }
 

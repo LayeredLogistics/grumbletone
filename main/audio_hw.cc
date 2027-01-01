@@ -102,7 +102,9 @@ bool AudioHwInit() {
     es8311_cfg.ctrl_if = ctrl_if;
     es8311_cfg.gpio_if = gpio_if;
     es8311_cfg.codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH;
-    es8311_cfg.pa_pin = AUDIO_CODEC_PA_PIN;
+    // Own GPIO9 here. The codec driver also claims pa_pin, and a second claim
+    // logs "gpio conflict" and can leave the NS4150 amp disabled.
+    es8311_cfg.pa_pin = -1;
     es8311_cfg.pa_reverted = false;  // AIPI Lite NS4150 enable is active high.
     // xiaozhi's AIPI Lite bring-up leaves MCLK unused and clocks the codec from BCLK.
     es8311_cfg.use_mclk = false;
@@ -140,6 +142,7 @@ bool AudioHwInit() {
     pa.pin_bit_mask = 1ULL << AUDIO_CODEC_PA_PIN;
     gpio_config(&pa);
     gpio_set_level(AUDIO_CODEC_PA_PIN, 1);
+    gpio_set_drive_capability(AUDIO_CODEC_PA_PIN, GPIO_DRIVE_CAP_2);
     ready = true;
     ESP_LOGI(TAG,
              "ES8311 open: %d Hz, 16-bit, I2S MCLK %d BCLK %d WS %d DOUT %d DIN %d, use_mclk=0",
@@ -183,6 +186,7 @@ int AudioHwWrite(const int16_t* data, int samples) {
     if (dev == nullptr) {
         return 0;
     }
+    gpio_set_level(AUDIO_CODEC_PA_PIN, 1);
     if (esp_codec_dev_write(dev, const_cast<int16_t*>(data), samples * sizeof(int16_t)) !=
         ESP_CODEC_DEV_OK) {
         return 0;

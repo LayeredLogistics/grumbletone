@@ -19,6 +19,8 @@
 #define AUDIO_I2S_GPIO_DIN GPIO_NUM_13
 #define AUDIO_I2S_GPIO_DOUT GPIO_NUM_11
 
+// NS4150 amp enable on the AIPI Lite. Active high. GPIO9 is the pin in the
+// xiaozhi AIPI Lite map; nothing else on this board is wired to it.
 #define AUDIO_CODEC_PA_PIN GPIO_NUM_9
 #define AUDIO_CODEC_I2C_SDA_PIN GPIO_NUM_5
 #define AUDIO_CODEC_I2C_SCL_PIN GPIO_NUM_4

@@ -621,7 +621,7 @@ void ApplyMenuChoice() {
         SaveSettings(g_settings);
         g_live.SetInputMode(g_settings.bench_mode ? gemini_live::InputMode::kOpenMic
                                                   : gemini_live::InputMode::kPushToTalk);
-        if (g_settings.bench_mode && WakeWordReady()) {
+        if (g_settings.bench_mode && WakeWordInit()) {
             ArmBenchWake();
         } else {
             g_wake_armed.store(false);
@@ -1019,9 +1019,7 @@ extern "C" void app_main(void) {
         ESP_LOGW(TAG, "battery sense unavailable");
     }
     bool audio_ok = AudioHwInit();
-    if (!WakeWordInit()) {
-        ESP_LOGW(TAG, "wake word unavailable; bench mode stays hands-free");
-    }
+    // WakeNet stays unloaded through setup. It is started only when bench mode turns on.
     g_settings = LoadSettings();
     DisplaySetGap(g_settings.gap_x, g_settings.gap_y);
     DriveInit(g_settings);
@@ -1063,6 +1061,9 @@ extern "C" void app_main(void) {
         }
         // Portal updates the screen once the AP name exists. Start it after a
         // short paint; WifiStartSetupPortal fills the AP name internally first.
+        ESP_LOGI(TAG, "before setup internal free=%u largest=%u",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         WifiStartSetupPortal(g_settings);
     }
 
@@ -1175,7 +1176,7 @@ extern "C" void app_main(void) {
     if (online) {
         OfflineClearNotes();
     }
-    if (g_settings.bench_mode && WakeWordReady()) {
+    if (g_settings.bench_mode && WakeWordInit()) {
         g_live.SetInputMode(gemini_live::InputMode::kOpenMic);
         ArmBenchWake();
     } else {

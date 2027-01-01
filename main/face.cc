@@ -5,7 +5,12 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+#endif
 
 namespace {
 
@@ -24,8 +29,10 @@ constexpr int kKnobH = 18;
 
 FaceMood g_mood = FaceMood::kWarming;
 float g_dim = 1.f;
-uint16_t g_frame[kW * kH];
-uint16_t g_prev[kW * kH];
+constexpr size_t kFrameBytes = static_cast<size_t>(kW * kH) * sizeof(uint16_t);
+uint16_t* g_frame = nullptr;
+uint16_t* g_prev = nullptr;
+uint16_t* g_tube_src = nullptr;
 FaceMood g_prev_mood = FaceMood::kWarming;
 uint32_t g_fade_ms = 0;
 bool g_have_prev = false;
@@ -33,8 +40,37 @@ bool g_have_prev = false;
 uint16_t g_knob[kKnobW * kKnobH];
 uint8_t g_knob_mask[kKnobW * kKnobH];
 uint16_t g_shaft[kKnobW * kKnobH];
-uint8_t g_tube_mask[kW * kH];
+uint8_t* g_tube_mask = nullptr;
 bool g_sprites_ready = false;
+
+void* FaceAlloc(size_t bytes) {
+#if defined(ESP_PLATFORM)
+    void* ptr = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ptr != nullptr) {
+        return ptr;
+    }
+#endif
+    return malloc(bytes);
+}
+
+bool EnsureFaceBuffers() {
+    if (g_frame && g_prev && g_tube_src && g_tube_mask) {
+        return true;
+    }
+    if (g_frame == nullptr) {
+        g_frame = static_cast<uint16_t*>(FaceAlloc(kFrameBytes));
+    }
+    if (g_prev == nullptr) {
+        g_prev = static_cast<uint16_t*>(FaceAlloc(kFrameBytes));
+    }
+    if (g_tube_src == nullptr) {
+        g_tube_src = static_cast<uint16_t*>(FaceAlloc(kFrameBytes));
+    }
+    if (g_tube_mask == nullptr) {
+        g_tube_mask = static_cast<uint8_t*>(FaceAlloc(static_cast<size_t>(kW * kH)));
+    }
+    return g_frame && g_prev && g_tube_src && g_tube_mask;
+}
 
 // Tube windows measured from the Direction A art. The old right-tube rect
 // started at x=74, which cut through the eye, and ended at x=100, which sliced
@@ -120,6 +156,9 @@ const uint16_t* FrameFor(FaceMood mood) {
 }
 
 void PrepareSprites() {
+    if (!EnsureFaceBuffers()) {
+        return;
+    }
     if (g_sprites_ready) {
         return;
     }
@@ -591,19 +630,22 @@ void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms, int battery_perce
     g_mood = mood;
     if (audio_level < 0) audio_level = 0;
     if (audio_level > 1) audio_level = 1;
+    if (!EnsureFaceBuffers()) {
+        return;
+    }
     PrepareSprites();
 
     const uint16_t* base = FrameFor(mood);
     if (!g_have_prev || mood != g_prev_mood) {
         if (g_have_prev) {
-            memcpy(g_prev, g_frame, sizeof(g_frame));
+            memcpy(g_prev, g_frame, kFrameBytes);
             g_fade_ms = t_ms;
         }
         g_prev_mood = mood;
         g_have_prev = true;
     }
 
-    memcpy(g_frame, base, sizeof(g_frame));
+    memcpy(g_frame, base, kFrameBytes);
     if (g_fade_ms != 0 && t_ms - g_fade_ms < 180) {
         float t = (t_ms - g_fade_ms) / 180.f;
         for (int i = 0; i < kW * kH; ++i) {
@@ -613,9 +655,8 @@ void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms, int battery_perce
 
     // Tube restore uses this frame, after the mood fade and before the eye.
     // The eye is redrawn afterwards so a tube window cannot stamp over it.
-    static uint16_t tube_src[kW * kH];
-    memcpy(tube_src, g_frame, sizeof(g_frame));
-    FlickerTubes(mood, t_ms, battery_percent, tube_src);
+    memcpy(g_tube_src, g_frame, kFrameBytes);
+    FlickerTubes(mood, t_ms, battery_percent, g_tube_src);
     if (mood != FaceMood::kError) {
         DrawEye(mood, audio_level, t_ms);
     }
@@ -666,8 +707,11 @@ void FaceDrawGuest(const char* name, uint8_t hue, float audio_level, uint32_t t_
 }
 
 void FaceDrawHandoff(uint32_t t_ms) {
+    if (!EnsureFaceBuffers()) {
+        return;
+    }
     PrepareSprites();
-    memcpy(g_frame, kFaceNeutral, sizeof(g_frame));
+    memcpy(g_frame, kFaceNeutral, kFrameBytes);
     DrawEye(FaceMood::kThinking, 0.f, t_ms);
     int sweep = static_cast<int>((t_ms / 12) % 148) - 10;
     uint32_t seed = t_ms * 1664525u + 1013904223u;
