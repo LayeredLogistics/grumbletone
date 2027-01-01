@@ -115,6 +115,13 @@ public:
     bool session_open() const { return session_open_.load(); }
     const std::string& last_error() const { return last_error_; }
 
+    // Board playback calls this when the speaker actually starts the reply.
+    bool NotePlaybackStarted();
+    // Compact timings for the last turn: release, activity end, first server
+    // message, first audio chunk, playback start. Empty until a turn finishes
+    // the first-audio step.
+    std::string LatencyLine() const;
+
 private:
     struct Impl;
     Impl* impl_;

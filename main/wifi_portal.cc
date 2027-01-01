@@ -57,6 +57,7 @@ esp_timer_handle_t reconnect_timer = nullptr;
 std::string ap_name;
 std::string status_text = "not connected";
 std::string gemini_status;
+std::string latency_status;
 bool clock_started = false;
 bool sntp_synced = false;
 ip_addr_t sta_dns_main = {};
@@ -667,6 +668,7 @@ esp_err_t RootGet(httpd_req_t* req) {
         "<div class=status>Status: " +
         HtmlEscape(status_text) +
         (gemini_status.empty() ? "" : ("<br>Gemini: " + HtmlEscape(gemini_status))) +
+        (latency_status.empty() ? "" : ("<br>Latency: " + HtmlEscape(latency_status))) +
         "</div>"
         "<p>Pick a 2.4 GHz network, or type the name. Then enter the Wi-Fi password and a Gemini API key. "
         "The key stays in this device's flash.</p>"
@@ -1145,6 +1147,9 @@ void StatusTask(void*) {
                  sntp_synced ? 1 : 0,
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        if (!latency_status.empty()) {
+            ESP_LOGI(TAG, "latency %s", latency_status.c_str());
+        }
         LogResolvers("status");
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
@@ -1266,6 +1271,18 @@ void WifiStartStatusLog() {
 std::string WifiTestGeminiKey(const std::string& api_key) { return RunKeyTest(StripSecret(api_key)); }
 
 void WifiNoteGeminiStatus(const std::string& text) { gemini_status = text; }
+
+void WifiNoteLatency(const std::string& text) { latency_status = text; }
+
+void WifiHoldRadioAwake() {
+    if (!wifi_ready) {
+        return;
+    }
+    esp_err_t err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "power save off: %s", esp_err_to_name(err));
+    }
+}
 
 bool WifiEnsureClock(int timeout_ms) {
     PrepareUplink();

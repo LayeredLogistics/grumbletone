@@ -53,7 +53,8 @@
 namespace {
 
 constexpr int kFrame = 240;  // 10 ms at 24 kHz
-constexpr size_t kPlayCap = 24000 * 2;  // 2 seconds
+constexpr size_t kPlayCap = 24000 * 6;  // 6 seconds of jitter buffer
+constexpr size_t kPreroll = 24000 * 250 / 1000;  // 250 ms
 
 gemini_live::Client g_live;
 DeviceSettings g_settings;
@@ -63,6 +64,11 @@ std::atomic<bool> g_interrupt{false};
 int16_t* g_play = nullptr;
 std::atomic<size_t> g_play_r{0};
 std::atomic<size_t> g_play_w{0};
+std::atomic<bool> g_gemini_stream{false};
+std::atomic<bool> g_play_primed{false};
+std::atomic<uint32_t> g_underruns{0};
+std::atomic<uint32_t> g_play_fill_ms{0};
+std::atomic<bool> g_underrun_open{false};
 
 std::string g_status = "BOOT";
 std::string g_detail;
@@ -128,27 +134,67 @@ void PowerOff() {
     esp_deep_sleep_start();
 }
 
-void PlayPush(const int16_t* samples, size_t count) {
-    if (g_play == nullptr || samples == nullptr) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_play_mu);
+size_t PlayFillLocked() {
     size_t w = g_play_w.load();
     size_t r = g_play_r.load();
-    for (size_t i = 0; i < count; ++i) {
-        size_t next = (w + 1) % kPlayCap;
-        if (next == r) {
-            break;  // drop if the speaker is behind; better than blocking TLS
-        }
-        g_play[w] = samples[i];
-        w = next;
+    return w >= r ? w - r : kPlayCap - r + w;
+}
+
+void PlayPush(const int16_t* samples, size_t count) {
+    if (g_play == nullptr || samples == nullptr || count == 0) {
+        return;
     }
-    g_play_w.store(w);
+    size_t done = 0;
+    int waits = 0;
+    while (done < count) {
+        size_t space = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_play_mu);
+            size_t w = g_play_w.load();
+            size_t r = g_play_r.load();
+            size_t used = w >= r ? w - r : kPlayCap - r + w;
+            space = (kPlayCap - 1) - used;
+            size_t n = count - done;
+            if (n > space) {
+                n = space;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                g_play[w] = samples[done + i];
+                w = (w + 1) % kPlayCap;
+            }
+            g_play_w.store(w);
+            done += n;
+            g_play_fill_ms.store(static_cast<uint32_t>(PlayFillLocked() * 1000 / 24000));
+        }
+        if (done < count) {
+            // Ring is full. Wait for the speaker instead of dropping words.
+            // The I2S task does not take this path.
+            if (++waits > 400) {
+                ESP_LOGW(TAG, "playback ring stayed full, dropping %u samples",
+                         static_cast<unsigned>(count - done));
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+    }
 }
 
 void PlayClear() {
     std::lock_guard<std::mutex> lock(g_play_mu);
     g_play_r.store(g_play_w.load());
+    g_play_primed.store(false);
+    g_gemini_stream.store(false);
+    g_underrun_open.store(false);
+    g_play_fill_ms.store(0);
+}
+
+std::string PlaybackLatencyLine() {
+    std::string line = g_live.LatencyLine();
+    char buf[48];
+    snprintf(buf, sizeof(buf), " under=%u fill=%ums", static_cast<unsigned>(g_underruns.load()),
+             static_cast<unsigned>(g_play_fill_ms.load()));
+    line += buf;
+    return line;
 }
 
 // 24 kHz -> 16 kHz by linear interpolation. 3 input samples become 2.
@@ -196,19 +242,54 @@ void AudioTask(void*) {
         if (g_interrupt.exchange(false)) {
             PlayClear();
         }
+        bool started = false;
         {
             std::lock_guard<std::mutex> lock(g_play_mu);
+            size_t fill = g_play == nullptr ? 0 : PlayFillLocked();
+            g_play_fill_ms.store(static_cast<uint32_t>(fill * 1000 / 24000));
+            gemini_live::State live = g_live.state();
+            bool live_turn = g_gemini_stream.load() &&
+                             (live == gemini_live::State::kSpeaking ||
+                              live == gemini_live::State::kThinking);
+            if (g_gemini_stream.load() && !g_play_primed.load()) {
+                // Hold the first speaker frames until about 250 ms is buffered,
+                // unless the model already finished a short utterance.
+                if (fill >= kPreroll || (!live_turn && fill > 0)) {
+                    g_play_primed.store(true);
+                }
+            }
+            bool play = !g_gemini_stream.load() || g_play_primed.load();
             size_t r = g_play_r.load();
             size_t w = g_play_w.load();
+            bool empty = true;
             for (int i = 0; i < kFrame; ++i) {
-                if (g_play == nullptr || r == w) {
+                if (!play || g_play == nullptr || r == w) {
                     spk[i] = 0;
                 } else {
                     spk[i] = g_play[r];
                     r = (r + 1) % kPlayCap;
+                    empty = false;
                 }
             }
             g_play_r.store(r);
+            if (g_gemini_stream.load() && g_play_primed.load() && empty && live_turn) {
+                if (!g_underrun_open.exchange(true)) {
+                    g_underruns.fetch_add(1);
+                    ESP_LOGW(TAG, "playback underrun count=%u fill_ms=%u",
+                             static_cast<unsigned>(g_underruns.load()),
+                             static_cast<unsigned>(g_play_fill_ms.load()));
+                }
+            } else if (!empty) {
+                g_underrun_open.store(false);
+            }
+            started = g_gemini_stream.load() && g_play_primed.load() && !empty;
+            if (g_gemini_stream.load() && !live_turn && PlayFillLocked() == 0) {
+                g_gemini_stream.store(false);
+                g_play_primed.store(false);
+            }
+        }
+        if (started && g_live.NotePlaybackStarted()) {
+            WifiNoteLatency(PlaybackLatencyLine());
         }
         if (AudioHwWrite(spk, kFrame) != kFrame) {
             ESP_LOGW(TAG, "speaker write failed amp=%d", AudioHwAmpEnabled() ? 1 : 0);
@@ -249,6 +330,8 @@ void TalkTask(void*) {
             continue;
         }
         if (cmd == kTalkBegin) {
+            WifiHoldRadioAwake();
+            g_underruns.store(0);
             SetStatus("CONNECT");
             g_live.BeginTalk();
             if (!g_live.session_open()) {
@@ -264,6 +347,7 @@ void TalkTask(void*) {
         } else if (cmd == kTalkEnd) {
             g_live.EndTalk();
             g_talking.store(false);
+            WifiNoteLatency(PlaybackLatencyLine());
             if (g_live.state() != gemini_live::State::kError) {
                 SetStatus("THINK");
             }
@@ -607,7 +691,14 @@ void UiTask(void*) {
             FaceDrawBanner(antic);
             DisplayFlush();
         }
-        vTaskDelay(pdMS_TO_TICKS(40));
+        // SPI flush of the face must not compete with the speaker while a
+        // reply is playing.
+        bool speaking = false;
+        {
+            std::lock_guard<std::mutex> lock(g_ui_mu);
+            speaking = g_status == "TALK" || g_status == "THINK";
+        }
+        vTaskDelay(pdMS_TO_TICKS(speaking ? 90 : 40));
     }
 }
 
@@ -1193,6 +1284,7 @@ extern "C" void app_main(void) {
             case gemini_live::State::kSpeaking:
                 g_status = "TALK";
                 g_state_mood = FaceMood::kTalking;
+                WifiHoldRadioAwake();
                 break;
             case gemini_live::State::kError:
                 g_status = "ERROR";
@@ -1212,7 +1304,10 @@ extern "C" void app_main(void) {
             g_detail = "Say Hi ESP";
         }
     };
-    cb.on_audio = [](const int16_t* samples, size_t count) { PlayPush(samples, count); };
+    cb.on_audio = [](const int16_t* samples, size_t count) {
+        g_gemini_stream.store(true);
+        PlayPush(samples, count);
+    };
     cb.on_interrupt_playback = []() { g_interrupt.store(true); };
     cb.on_error = [](const std::string& message) {
         if (g_hw_error.load()) {

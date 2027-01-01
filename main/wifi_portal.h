@@ -20,5 +20,8 @@ void WifiStartStatusLog();
 // Starts SNTP once and waits until the clock is in 2026 or later, or timeout.
 bool WifiEnsureClock(int timeout_ms);
 void WifiNoteGeminiStatus(const std::string& text);
+void WifiNoteLatency(const std::string& text);
+// Keep the station radio out of power save while a Live session is active.
+void WifiHoldRadioAwake();
 // Checks the key, the saved model, and the Live socket. Does not log the key.
 std::string WifiTestGeminiKey(const std::string& api_key);

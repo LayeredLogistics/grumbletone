@@ -50,8 +50,10 @@ constexpr time_t kClockReadyUnix = 1767225600;
 
 constexpr EventBits_t kSetupDoneBit = BIT0;
 constexpr EventBits_t kSetupFailBit = BIT1;
-constexpr size_t kRxCap = 96 * 1024;
-constexpr size_t kUplinkBatchSamples = 16000 * 80 / 1000;  // 80 ms
+constexpr size_t kRxCap = 192 * 1024;
+constexpr size_t kPcmCap = 160 * 1024;
+constexpr size_t kUplinkBatchSamples = 16000 * 60 / 1000;  // 60 ms
+constexpr int kWsBufferBytes = 32 * 1024;
 constexpr int kSetupTimeoutMs = 12000;
 constexpr int64_t kIdleCloseUs = 90LL * 1000 * 1000;
 constexpr int64_t kResumeMaxAgeUs = 90LL * 60 * 1000 * 1000;
@@ -71,23 +73,137 @@ std::string Base64Encode(const uint8_t* data, size_t len) {
     return out;
 }
 
-std::vector<uint8_t> Base64Decode(const char* b64) {
-    if (b64 == nullptr) {
-        return {};
+const char* SkipJsonSpace(const char* p, const char* end) {
+    while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) {
+        ++p;
     }
-    size_t len = strlen(b64);
-    size_t out_len = 0;
-    mbedtls_base64_decode(nullptr, 0, &out_len, reinterpret_cast<const unsigned char*>(b64), len);
-    std::vector<uint8_t> out(out_len);
-    if (out_len == 0) {
-        return {};
+    return p;
+}
+
+// Copy a JSON string value, handling the escapes Live actually emits.
+bool ReadJsonString(const char* quote, const char* end, std::string* out, const char** after) {
+    if (quote >= end || *quote != '"') {
+        return false;
     }
-    if (mbedtls_base64_decode(out.data(), out.size(), &out_len,
-                              reinterpret_cast<const unsigned char*>(b64), len) != 0) {
-        return {};
+    const char* p = quote + 1;
+    out->clear();
+    while (p < end) {
+        char c = *p++;
+        if (c == '"') {
+            if (after) {
+                *after = p;
+            }
+            return true;
+        }
+        if (c == '\\' && p < end) {
+            char e = *p++;
+            if (e == 'n') {
+                out->push_back('\n');
+            } else if (e == 't') {
+                out->push_back('\t');
+            } else {
+                out->push_back(e);
+            }
+            continue;
+        }
+        out->push_back(c);
     }
-    out.resize(out_len);
-    return out;
+    return false;
+}
+
+const char* FindJsonKey(const char* json, size_t len, const char* key) {
+    if (json == nullptr || key == nullptr) {
+        return nullptr;
+    }
+    std::string needle = std::string("\"") + key + "\"";
+    const char* end = json + len;
+    const char* p = json;
+    while (p < end) {
+        const char* hit = static_cast<const char*>(memmem(p, static_cast<size_t>(end - p), needle.data(),
+                                                          needle.size()));
+        if (hit == nullptr) {
+            return nullptr;
+        }
+        const char* colon = SkipJsonSpace(hit + needle.size(), end);
+        if (colon < end && *colon == ':') {
+            return SkipJsonSpace(colon + 1, end);
+        }
+        p = hit + 1;
+    }
+    return nullptr;
+}
+
+bool JsonKeyTrue(const char* json, size_t len, const char* key) {
+    const char* value = FindJsonKey(json, len, key);
+    return value != nullptr && static_cast<size_t>((json + len) - value) >= 4 &&
+           strncmp(value, "true", 4) == 0;
+}
+
+bool JsonKeyString(const char* json, size_t len, const char* key, std::string* out) {
+    const char* value = FindJsonKey(json, len, key);
+    if (value == nullptr) {
+        return false;
+    }
+    return ReadJsonString(value, json + len, out, nullptr);
+}
+
+// Pull every inlineData.data blob without building a cJSON tree. Audio frames
+// are tens of kilobytes; parsing them as JSON copies the base64 again and
+// stalls the websocket task.
+int ForEachInlineAudio(const char* json, size_t len,
+                       void (*fn)(const char* b64, size_t b64_len, void* ctx), void* ctx) {
+    const char* end = json + len;
+    const char* p = json;
+    int found = 0;
+    while (p < end) {
+        const char* hit = static_cast<const char*>(
+            memmem(p, static_cast<size_t>(end - p), "\"inlineData\"", 12));
+        if (hit == nullptr) {
+            break;
+        }
+        const char* data_key = static_cast<const char*>(
+            memmem(hit, static_cast<size_t>(end - hit), "\"data\"", 6));
+        if (data_key == nullptr) {
+            break;
+        }
+        const char* value = SkipJsonSpace(data_key + 6, end);
+        if (value < end && *value == ':') {
+            value = SkipJsonSpace(value + 1, end);
+        }
+        if (value >= end || *value != '"') {
+            p = hit + 12;
+            continue;
+        }
+        const char* b64 = value + 1;
+        const char* q = b64;
+        while (q < end && *q != '"') {
+            if (*q == '\\' && q + 1 < end) {
+                q += 2;
+            } else {
+                ++q;
+            }
+        }
+        if (q >= end) {
+            break;
+        }
+        fn(b64, static_cast<size_t>(q - b64), ctx);
+        found++;
+        p = q + 1;
+    }
+    return found;
+}
+
+bool ExtractTranscript(const char* json, size_t len, const char* object_key, std::string* text) {
+    const char* obj = FindJsonKey(json, len, object_key);
+    if (obj == nullptr) {
+        return false;
+    }
+    // The transcript object is small. Search only a short window after the key.
+    size_t window = static_cast<size_t>((json + len) - obj);
+    if (window > 512) {
+        window = 512;
+    }
+    return JsonKeyString(obj, window, "text", text) && !text->empty();
 }
 
 std::string Truncate(const std::string& text, size_t max) {
@@ -541,6 +657,15 @@ struct Client::Impl {
     char* rx = nullptr;
     size_t rx_len = 0;
     bool rx_overflow = false;
+    uint8_t* pcm = nullptr;
+
+    std::atomic<int64_t> t_release_us{0};
+    std::atomic<int64_t> t_activity_end_us{0};
+    std::atomic<int64_t> t_first_msg_us{0};
+    std::atomic<int64_t> t_first_audio_us{0};
+    std::atomic<int64_t> t_playback_us{0};
+    std::atomic<bool> await_reply{false};
+    std::string latency_line;
 
     std::atomic<bool> setup_done{false};
     std::atomic<bool> closing{false};
@@ -584,7 +709,7 @@ struct Client::Impl {
         }
         // 400 ms is long enough for a congested link and short enough that a
         // stuck send cannot stall the caller for seconds.
-        int sent = esp_websocket_client_send_text(ws, text.c_str(), text.size(), pdMS_TO_TICKS(400));
+        int sent = esp_websocket_client_send_text(ws, text.c_str(), text.size(), pdMS_TO_TICKS(1000));
         if (sent < 0) {
             ESP_LOGW(TAG, "websocket send failed");
             return false;
@@ -612,6 +737,11 @@ struct Client::Impl {
         cJSON* gen = cJSON_AddObjectToObject(setup, "generationConfig");
         cJSON* modalities = cJSON_AddArrayToObject(gen, "responseModalities");
         cJSON_AddItemToArray(modalities, cJSON_CreateString("AUDIO"));
+        // gemini-live-1 defaults to MINIMAL when this is omitted. Set it
+        // explicitly so a stored model cannot sit in background reasoning and
+        // speak a few words, pause, then continue.
+        cJSON* thinking = cJSON_AddObjectToObject(gen, "thinkingConfig");
+        cJSON_AddStringToObject(thinking, "thinkingLevel", "MINIMAL");
         cJSON* speech = cJSON_AddObjectToObject(gen, "speechConfig");
         cJSON* voice = cJSON_AddObjectToObject(cJSON_AddObjectToObject(speech, "voiceConfig"),
                                                "prebuiltVoiceConfig");
@@ -670,9 +800,10 @@ struct Client::Impl {
             cJSON* d = cJSON_CreateObject();
             cJSON_AddStringToObject(d, "name", tool.name.c_str());
             cJSON_AddStringToObject(d, "description", tool.description.c_str());
-            // gemini-live-1 defaults function calls to NON_BLOCKING. BLOCKING
-            // makes the model wait for the card or note result before speaking.
-            cJSON_AddStringToObject(d, "behavior", "BLOCKING");
+            // NON_BLOCKING lets the model keep speaking while the board shows
+            // the card or runs the note. BLOCKING inserted a pause after every
+            // tool call.
+            cJSON_AddStringToObject(d, "behavior", "NON_BLOCKING");
             if (!tool.parameters_json.empty()) {
                 cJSON* params = cJSON_Parse(tool.parameters_json.c_str());
                 if (params) {
@@ -780,16 +911,37 @@ struct Client::Impl {
         }
     }
 
-    void DeliverAudio(const char* b64) {
-        if (drop_audio.load()) {
+    void NoteFirstServerMessage() {
+        if (!await_reply.load() || t_first_msg_us.load() != 0) {
             return;
         }
-        auto pcm = Base64Decode(b64);
-        if (pcm.size() < 2) {
+        t_first_msg_us.store(esp_timer_get_time());
+        RefreshLatencyLine();
+        ESP_LOGI(TAG, "first server message, %s", latency_line.c_str());
+    }
+
+    void RefreshLatencyLine() {
+        int64_t release = t_release_us.load();
+        int64_t ended = t_activity_end_us.load();
+        int64_t msg = t_first_msg_us.load();
+        int64_t audio = t_first_audio_us.load();
+        int64_t play = t_playback_us.load();
+        auto ms = [](int64_t from, int64_t to) -> int {
+            if (from == 0 || to == 0 || to < from) {
+                return -1;
+            }
+            return static_cast<int>((to - from) / 1000);
+        };
+        char buf[96];
+        snprintf(buf, sizeof(buf), "lat end=%d msg=%d aud=%d play=%d", ms(release, ended),
+                 ms(ended, msg), ms(ended, audio), ms(ended, play));
+        latency_line = buf;
+    }
+
+    void DeliverPcm(const int16_t* samples, size_t count) {
+        if (samples == nullptr || count == 0 || drop_audio.load()) {
             return;
         }
-        size_t count = pcm.size() / 2;
-        const auto* samples = reinterpret_cast<const int16_t*>(pcm.data());
         float level = RmsLevel(samples, count);
         float prev = owner->output_level_.load();
         owner->output_level_.store(prev * 0.55f + level * 0.45f);
@@ -797,8 +949,62 @@ struct Client::Impl {
             SetState(State::kSpeaking);
         }
         last_activity_us = esp_timer_get_time();
+        if (await_reply.load() && t_first_audio_us.load() == 0) {
+            t_first_audio_us.store(last_activity_us);
+            RefreshLatencyLine();
+            ESP_LOGI(TAG, "first audio chunk, %s", latency_line.c_str());
+        }
         if (callbacks.on_audio) {
             callbacks.on_audio(samples, count);
+        }
+    }
+
+    void DeliverAudioB64(const char* b64, size_t b64_len) {
+        if (drop_audio.load() || b64 == nullptr || b64_len == 0 || pcm == nullptr) {
+            return;
+        }
+        size_t out_len = 0;
+        int rc = mbedtls_base64_decode(pcm, kPcmCap, &out_len,
+                                       reinterpret_cast<const unsigned char*>(b64), b64_len);
+        if (rc != 0 || out_len < 2) {
+            return;
+        }
+        DeliverPcm(reinterpret_cast<const int16_t*>(pcm), out_len / 2);
+    }
+
+    static void DeliverAudioThunk(const char* b64, size_t b64_len, void* ctx) {
+        static_cast<Impl*>(ctx)->DeliverAudioB64(b64, b64_len);
+    }
+
+    void ApplyTurnFlags(bool interrupted, bool turn_complete, const std::string& interaction) {
+        if (interrupted) {
+            drop_audio.store(false);
+            owner->output_level_.store(0);
+            if (callbacks.on_interrupt_playback) {
+                callbacks.on_interrupt_playback();
+            }
+            SetState(talking.load() ? State::kListening : State::kIdle);
+            return;
+        }
+        if (!turn_complete) {
+            return;
+        }
+        drop_audio.store(false);
+        owner->output_level_.store(0);
+        // gemini-live-1 sends turnComplete after each spoken segment. If
+        // interactionStatus is still IN_PROGRESS, more audio is coming.
+        bool still_working = interaction.find("IN_PROGRESS") != std::string::npos;
+        if (still_working) {
+            SetState(State::kThinking);
+            return;
+        }
+        await_reply.store(false);
+        if (talking.load()) {
+            SetState(State::kListening);
+        } else if (config.input_mode == InputMode::kOpenMic && mic_forward.load()) {
+            SetState(State::kListening);
+        } else {
+            SetState(State::kIdle);
         }
     }
 
@@ -822,7 +1028,7 @@ struct Client::Impl {
             const cJSON* data =
                 cJSON_GetObjectItem(cJSON_GetObjectItem(part, "inlineData"), "data");
             if (cJSON_IsString(data)) {
-                DeliverAudio(data->valuestring);
+                DeliverAudioB64(data->valuestring, strlen(data->valuestring));
             }
         }
 
@@ -834,27 +1040,48 @@ struct Client::Impl {
             }
         }
 
-        if (cJSON_IsTrue(cJSON_GetObjectItem(content, "interrupted"))) {
-            drop_audio.store(false);
-            owner->output_level_.store(0);
-            if (callbacks.on_interrupt_playback) {
-                callbacks.on_interrupt_playback();
+        const cJSON* status = cJSON_GetObjectItem(content, "interactionStatus");
+        std::string interaction = cJSON_IsString(status) ? status->valuestring : "";
+        ApplyTurnFlags(cJSON_IsTrue(cJSON_GetObjectItem(content, "interrupted")),
+                       cJSON_IsTrue(cJSON_GetObjectItem(content, "turnComplete")), interaction);
+    }
+
+    void HandleAudioMessageFast(const char* data, size_t len) {
+        std::string text;
+        if (ExtractTranscript(data, len, "inputTranscription", &text)) {
+            last_activity_us = esp_timer_get_time();
+            if (callbacks.on_input_transcript) {
+                callbacks.on_input_transcript(text);
             }
-            SetState(talking.load() ? State::kListening : State::kIdle);
-        } else if (cJSON_IsTrue(cJSON_GetObjectItem(content, "turnComplete"))) {
-            drop_audio.store(false);
-            owner->output_level_.store(0);
-            if (talking.load()) {
-                SetState(State::kListening);
-            } else if (config.input_mode == InputMode::kOpenMic && mic_forward.load()) {
-                SetState(State::kListening);
-            } else {
-                SetState(State::kIdle);
+            if (owner->state_.load() != State::kSpeaking) {
+                SetState(State::kThinking);
             }
         }
+        ForEachInlineAudio(data, len, &Impl::DeliverAudioThunk, this);
+        if (ExtractTranscript(data, len, "outputTranscription", &text)) {
+            if (callbacks.on_output_transcript) {
+                callbacks.on_output_transcript(text);
+            }
+        }
+        std::string interaction;
+        JsonKeyString(data, len, "interactionStatus", &interaction);
+        ApplyTurnFlags(JsonKeyTrue(data, len, "interrupted"), JsonKeyTrue(data, len, "turnComplete"),
+                       interaction);
     }
 
     void HandleMessage(const char* data, size_t len) {
+        NoteFirstServerMessage();
+        const bool has_audio =
+            memmem(data, len, "\"inlineData\"", 12) != nullptr;
+        const bool needs_tree = memmem(data, len, "\"toolCall\"", 10) != nullptr ||
+                                memmem(data, len, "\"setupComplete\"", 15) != nullptr ||
+                                memmem(data, len, "\"sessionResumptionUpdate\"", 25) != nullptr ||
+                                memmem(data, len, "\"goAway\"", 8) != nullptr ||
+                                memmem(data, len, "\"error\"", 7) != nullptr;
+        if (has_audio && !needs_tree) {
+            HandleAudioMessageFast(data, len);
+            return;
+        }
         cJSON* root = cJSON_ParseWithLength(data, len);
         if (root == nullptr) {
             ESP_LOGW(TAG, "bad JSON (%u bytes)", (unsigned)len);
@@ -1075,8 +1302,11 @@ struct Client::Impl {
         esp_websocket_client_config_t ws_cfg = {};
         ws_cfg.uri = uri.c_str();
         ws_cfg.headers = auth_header.c_str();
-        ws_cfg.buffer_size = 8192;
+        ws_cfg.buffer_size = kWsBufferBytes;
         ws_cfg.task_stack = 12288;
+        ws_cfg.task_prio = 7;
+        ws_cfg.task_core_id_set = true;
+        ws_cfg.task_core_id = 0;
         ws_cfg.network_timeout_ms = 10000;
         ws_cfg.reconnect_timeout_ms = 10000;
         ws_cfg.disable_auto_reconnect = true;
@@ -1323,6 +1553,10 @@ Client::Client() {
     if (impl_->rx == nullptr) {
         impl_->rx = static_cast<char*>(malloc(kRxCap + 1));
     }
+    impl_->pcm = static_cast<uint8_t*>(heap_caps_malloc(kPcmCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (impl_->pcm == nullptr) {
+        impl_->pcm = static_cast<uint8_t*>(malloc(kPcmCap));
+    }
     impl_->tool_queue = xQueueCreate(8, sizeof(Impl::ToolJob*));
     xTaskCreate(&Impl::ToolTask, "gl_tool", 8192, impl_, 5, &impl_->tool_task);
     xTaskCreate(&Impl::MaintTask, "gl_maint", 12288, impl_, 4, &impl_->maint_task);
@@ -1426,11 +1660,11 @@ void Client::BeginTalk() {
     if (!EnsureSession()) {
         return;
     }
-    impl_->talking.store(true);
     impl_->drop_audio.store(false);
     if (impl_->config.input_mode == InputMode::kPushToTalk) {
         impl_->SendRaw("{\"realtimeInput\":{\"activityStart\":{}}}");
     }
+    impl_->talking.store(true);
     impl_->SetState(State::kListening);
 }
 
@@ -1438,6 +1672,11 @@ void Client::EndTalk() {
     if (!impl_->talking.load()) {
         return;
     }
+    impl_->t_release_us.store(esp_timer_get_time());
+    impl_->t_activity_end_us.store(0);
+    impl_->t_first_msg_us.store(0);
+    impl_->t_first_audio_us.store(0);
+    impl_->t_playback_us.store(0);
     impl_->FlushUplink();
     impl_->talking.store(false);
     if (impl_->config.input_mode == InputMode::kPushToTalk) {
@@ -1445,6 +1684,10 @@ void Client::EndTalk() {
     } else {
         impl_->SendRaw("{\"realtimeInput\":{\"audioStreamEnd\":true}}");
     }
+    impl_->t_activity_end_us.store(esp_timer_get_time());
+    impl_->await_reply.store(true);
+    impl_->RefreshLatencyLine();
+    ESP_LOGI(TAG, "PTT release, activity end sent, %s", impl_->latency_line.c_str());
     impl_->SetState(State::kThinking);
 }
 
@@ -1473,6 +1716,20 @@ void Client::PushMic(const int16_t* samples, size_t count) {
         }
     }
     impl_->uplink.insert(impl_->uplink.end(), samples, samples + count);
+}
+
+bool Client::NotePlaybackStarted() {
+    if (impl_->t_playback_us.load() != 0) {
+        return false;
+    }
+    impl_->t_playback_us.store(esp_timer_get_time());
+    impl_->RefreshLatencyLine();
+    ESP_LOGI(TAG, "playback start, %s", impl_->latency_line.c_str());
+    return true;
+}
+
+std::string Client::LatencyLine() const {
+    return impl_->latency_line;
 }
 
 void Client::SetMicForwarding(bool enabled) {
