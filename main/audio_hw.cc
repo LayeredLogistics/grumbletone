@@ -103,7 +103,9 @@ bool AudioHwInit() {
     es8311_cfg.gpio_if = gpio_if;
     es8311_cfg.codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH;
     es8311_cfg.pa_pin = AUDIO_CODEC_PA_PIN;
-    es8311_cfg.use_mclk = true;
+    es8311_cfg.pa_reverted = false;  // AIPI Lite NS4150 enable is active high.
+    // xiaozhi's AIPI Lite bring-up leaves MCLK unused and clocks the codec from BCLK.
+    es8311_cfg.use_mclk = false;
     es8311_cfg.hw_gain.pa_voltage = 5.0;
     es8311_cfg.hw_gain.codec_dac_voltage = 3.3;
     codec_if = es8311_codec_new(&es8311_cfg);
@@ -131,6 +133,7 @@ bool AudioHwInit() {
     }
     esp_codec_dev_set_in_gain(dev, 30.0);
     esp_codec_dev_set_out_vol(dev, volume);
+    esp_codec_dev_set_out_mute(dev, false);
 
     gpio_config_t pa = {};
     pa.mode = GPIO_MODE_OUTPUT;
@@ -138,8 +141,17 @@ bool AudioHwInit() {
     gpio_config(&pa);
     gpio_set_level(AUDIO_CODEC_PA_PIN, 1);
     ready = true;
-    ESP_LOGI(TAG, "ES8311 open at %d Hz", AUDIO_SAMPLE_RATE);
+    ESP_LOGI(TAG,
+             "ES8311 open: %d Hz, 16-bit, I2S MCLK %d BCLK %d WS %d DOUT %d DIN %d, use_mclk=0",
+             AUDIO_SAMPLE_RATE, AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS,
+             AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN);
+    ESP_LOGI(TAG, "amp enable GPIO%d level=%d (1=on), DAC unmuted, volume=%d",
+             AUDIO_CODEC_PA_PIN, gpio_get_level(AUDIO_CODEC_PA_PIN), volume);
     return true;
+}
+
+bool AudioHwAmpEnabled() {
+    return gpio_get_level(AUDIO_CODEC_PA_PIN) == 1;
 }
 
 void AudioHwSetVolume(int v) {

@@ -6,6 +6,7 @@
 // Returns false if the codec or I2S path failed. Does not abort.
 bool AudioHwInit();
 bool AudioHwReady();
+bool AudioHwAmpEnabled();
 void AudioHwSetVolume(int volume);
 // Blocking reads/writes of mono 24 kHz PCM. samples is the sample count.
 int AudioHwRead(int16_t* dest, int samples);

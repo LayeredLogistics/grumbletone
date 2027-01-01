@@ -87,11 +87,12 @@ The first install of this dual-OTA layout needs that full merged image. Later up
 1. After flashing, the screen shows `SETUP` and an open access point named `Grumbletone-XXXX`.
 2. Join that network from a phone or laptop.
 3. Open `http://192.168.4.1`.
-4. Enter your Wi-Fi name, Wi-Fi password, and your Gemini API key. The model field can stay `gemini-live-1`.
+4. Pick a 2.4 GHz network from the scan list, or type the name. Enter the Wi-Fi password and your Gemini API key. The model field can stay `gemini-live-1`.
 5. Drive client id and secret are optional. Leave them blank if you are not using Drive.
 6. Quiet hours default to 22 and 7.
-7. Save. The device reboots, joins Wi-Fi, and waits on the radio face.
-8. Tap the right button, speak, then tap again.
+7. Save. The device reboots, plays a short boot chime, and joins Wi-Fi.
+8. If the join fails, the screen shows the reason, such as `network not found` or `wrong password or auth fail`, and the setup network comes back.
+9. Tap the right button, speak, then tap again. The speaker should already have chimed at boot, even before Wi-Fi is up.
 
 The key and Wi-Fi password stay in NVS on the device. To change them later, open the menu and choose Wi-Fi setup. Leave the key field blank to keep the key already stored.
 
@@ -105,9 +106,11 @@ Anyone who can open the setup page while the device is in setup mode can replace
 | Left tap | Flip through the last 20 info cards. In a walk-me-through, go to the next step. In the menu, move to the next item. |
 | Left hold, about 1 s | Dismiss a card, leave the menu, or leave the volume screen. In a walk-me-through, go back one step. |
 | Left hold, 3 s | Power off on battery. The left button is also the power button. |
-| Both buttons, about 1 s | Open the menu. If pocket lock is on, this unlocks. |
+| Both buttons, about 1 s | Open the menu. If pocket lock is on, this unlocks. Release both buttons before using the menu. |
 
-Menu items: Characters, Ledger, Tools, Timers, Subtitles, Bench mode, Volume, Wi-Fi setup, Link Drive, Sync Drive, Update, Pocket lock. Tools work with no Wi-Fi and no key.
+Menu items: Characters, Ledger, Tools, Timers, Subtitles, Bench mode, Volume, Wi-Fi setup, Display, Link Drive, Sync Drive, Update, Pocket lock. Tools work with no Wi-Fi and no key.
+
+Volume plays a short tone on each step. Display shows a 1-pixel border. Left tap cycles panel offsets, right tap saves the one where the border is complete, and left hold cancels.
 
 The module BOOT button under the back cover is GPIO0 and is only for the ROM bootloader.
 
@@ -156,7 +159,9 @@ Host previews are rebuilt with `/usr/bin/python3 preview/render_faces.py`. The f
 
 ## If something fails
 
-A missing Wi-Fi name or API key opens the setup portal. It does not reboot in a loop. If the saved network is down, the radio stays usable offline and the menu Tools still work.
+A missing Wi-Fi name or API key opens the setup portal. It does not reboot in a loop. If the join fails, the screen and the setup page show the last reason in plain words, and the setup network opens again. The radio stays usable offline, the boot chime and menu tools still work, and quiet hours stay off until the clock has synced.
+
+USB serial logs at 115200. Look for `wifi` join lines, `STA_DISCONNECTED reason=`, and `audio_hw` codec and amp-enable lines.
 
 A failed Gemini connection, a rejected key, or a dropped link shows the popped-tube error face and a short hint. Tap the right button to try again.
 

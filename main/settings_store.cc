@@ -43,6 +43,14 @@ DeviceSettings LoadSettings() {
     if (nvs_get_i32(nvs, "quiet_end", &quiet_end) == ESP_OK) {
         s.quiet_end = quiet_end;
     }
+    int32_t gap_x = 0;
+    int32_t gap_y = 0;
+    if (nvs_get_i32(nvs, "gap_x", &gap_x) == ESP_OK) {
+        s.gap_x = gap_x;
+    }
+    if (nvs_get_i32(nvs, "gap_y", &gap_y) == ESP_OK) {
+        s.gap_y = gap_y;
+    }
     int32_t v = 70;
     if (nvs_get_i32(nvs, "volume", &v) == ESP_OK) {
         s.volume = v;
@@ -91,6 +99,8 @@ bool SaveSettings(const DeviceSettings& s) {
               nvs_set_u8(nvs, "bench", s.bench_mode ? 1 : 0) == ESP_OK &&
               nvs_set_i32(nvs, "quiet_start", s.quiet_start) == ESP_OK &&
               nvs_set_i32(nvs, "quiet_end", s.quiet_end) == ESP_OK &&
+              nvs_set_i32(nvs, "gap_x", s.gap_x) == ESP_OK &&
+              nvs_set_i32(nvs, "gap_y", s.gap_y) == ESP_OK &&
               nvs_commit(nvs) == ESP_OK;
     nvs_close(nvs);
     return ok;

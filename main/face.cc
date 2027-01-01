@@ -33,7 +33,21 @@ bool g_have_prev = false;
 uint16_t g_knob[kKnobW * kKnobH];
 uint8_t g_knob_mask[kKnobW * kKnobH];
 uint16_t g_shaft[kKnobW * kKnobH];
+uint8_t g_tube_mask[kW * kH];
 bool g_sprites_ready = false;
+
+// Tube windows measured from the Direction A art. The old right-tube rect
+// started at x=74, which cut through the eye, and ended at x=100, which sliced
+// the outer glass. Inclusive art bounds are left x=1..47 y=12..61 and right
+// x=79..106 y=11..56. Windows below are x, y, w, h with an exclusive end.
+struct TubeWin {
+    int x;
+    int y;
+    int w;
+    int h;
+};
+constexpr TubeWin kLeftTube{1, 12, 47, 50};
+constexpr TubeWin kRightTube{79, 10, 28, 48};
 
 bool g_gag = false;
 uint32_t g_gag_t0 = 0;
@@ -130,7 +144,43 @@ void PrepareSprites() {
             g_shaft[y * kKnobW + x] = Rgb565(28, 24, 20);
         }
     }
+    // Glow mask comes from the neutral art so every mood flickers the same glass.
+    // Eye pixels stay out of the mask: the brass ring is warm and must not pulse
+    // with the tubes.
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            uint16_t c = base[y * kW + x];
+            int r, g, b;
+            Unpack(c, &r, &g, &b);
+            int dx = x - kEyeX;
+            int dy = y - kEyeY;
+            bool eye = dx * dx + dy * dy <= 20 * 20;
+            bool warm = r > 10 && r > b + 3 && r + 2 >= g;
+            g_tube_mask[y * kW + x] = (!eye && warm) ? 1 : 0;
+        }
+    }
     g_sprites_ready = true;
+}
+
+void FlickerTubeWin(const TubeWin& win, float level, const uint16_t* source) {
+    int x0 = win.x < 0 ? 0 : win.x;
+    int y0 = win.y < 0 ? 0 : win.y;
+    int x1 = win.x + win.w;
+    int y1 = win.y + win.h;
+    if (x1 > kW) x1 = kW;
+    if (y1 > kH) y1 = kH;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            int i = y * kW + x;
+            // Restore this window from the current frame source, then glow only
+            // the masked glass. Unmasked chassis pixels stay as restored.
+            uint16_t src = source[i];
+            g_frame[i] = src;
+            if (g_tube_mask[i]) {
+                g_frame[i] = Scale(src, level);
+            }
+        }
+    }
 }
 
 void DrawEye(FaceMood mood, float audio_level, uint32_t t_ms) {
@@ -214,7 +264,7 @@ void DrawEye(FaceMood mood, float audio_level, uint32_t t_ms) {
     Plot(kEyeX + 1, kEyeY, Rgb565(160, 240, 120));
 }
 
-void FlickerTubes(FaceMood mood, uint32_t t_ms, int battery) {
+void FlickerTubes(FaceMood mood, uint32_t t_ms, int battery, const uint16_t* source) {
     float level = 1.f;
     if (mood == FaceMood::kWarming) {
         level = 0.55f + 0.2f * std::sin(t_ms / 180.f);
@@ -230,20 +280,8 @@ void FlickerTubes(FaceMood mood, uint32_t t_ms, int battery) {
         level *= 0.35f + 0.65f * (battery / 30.f);
     }
     level *= g_dim;
-    auto shade_rect = [&](int x0, int y0, int x1, int y1) {
-        for (int y = y0; y <= y1; ++y) {
-            for (int x = x0; x <= x1; ++x) {
-                uint16_t c = Peek(x, y);
-                int r, g, b;
-                Unpack(c, &r, &g, &b);
-                if (r > 8 && r > b + 2) {
-                    Plot(x, y, Scale(c, level));
-                }
-            }
-        }
-    };
-    shade_rect(2, 12, 32, 56);
-    shade_rect(74, 6, 100, 56);
+    FlickerTubeWin(kLeftTube, level, source);
+    FlickerTubeWin(kRightTube, level, source);
 }
 
 void DrawNeedle(FaceMood mood, float audio_level, uint32_t t_ms, const uint16_t* base) {
@@ -573,11 +611,15 @@ void FaceDraw(FaceMood mood, float audio_level, uint32_t t_ms, int battery_perce
         }
     }
 
+    // Tube restore uses this frame, after the mood fade and before the eye.
+    // The eye is redrawn afterwards so a tube window cannot stamp over it.
+    static uint16_t tube_src[kW * kH];
+    memcpy(tube_src, g_frame, sizeof(g_frame));
+    FlickerTubes(mood, t_ms, battery_percent, tube_src);
     if (mood != FaceMood::kError) {
         DrawEye(mood, audio_level, t_ms);
     }
-    FlickerTubes(mood, t_ms, battery_percent);
-    DrawNeedle(mood, audio_level, t_ms, base);
+    DrawNeedle(mood, audio_level, t_ms, g_frame);
     DrawBattery(battery_percent, t_ms);
     TwitchMoustache(t_ms, mood);
     if (mood == FaceMood::kError) {

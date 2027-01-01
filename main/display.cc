@@ -14,6 +14,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+#include <cstdio>
 #include <cstring>
 
 #define TAG "display"
@@ -23,6 +24,16 @@ esp_lcd_panel_handle_t panel = nullptr;
 uint16_t* fb = nullptr;
 uint16_t* tx = nullptr;
 SemaphoreHandle_t draw_mu = nullptr;
+int gap_x = 0;
+int gap_y = 0;
+int gap_index = 0;
+
+struct GapCand {
+    int x;
+    int y;
+};
+constexpr GapCand kGaps[] = {{0, 0}, {2, 1}, {1, 2}, {2, 3}, {3, 2}, {0, 32}, {32, 0}, {2, 0}, {0, 2}};
+constexpr int kGapCount = sizeof(kGaps) / sizeof(kGaps[0]);
 
 void Lock() {
     if (draw_mu) {
@@ -36,6 +47,57 @@ void Unlock() {
     }
 }
 }  // namespace
+
+void DisplaySetGap(int x_gap, int y_gap) {
+    gap_x = x_gap;
+    gap_y = y_gap;
+    gap_index = 0;
+    for (int i = 0; i < kGapCount; ++i) {
+        if (kGaps[i].x == gap_x && kGaps[i].y == gap_y) {
+            gap_index = i;
+            break;
+        }
+    }
+    if (panel) {
+        esp_lcd_panel_set_gap(panel, gap_x, gap_y);
+    }
+    ESP_LOGI(TAG, "panel gap %d,%d", gap_x, gap_y);
+}
+
+void DisplayGetGap(int* x_gap, int* y_gap) {
+    if (x_gap) *x_gap = gap_x;
+    if (y_gap) *y_gap = gap_y;
+}
+
+int DisplayCycleGap() {
+    gap_index = (gap_index + 1) % kGapCount;
+    DisplaySetGap(kGaps[gap_index].x, kGaps[gap_index].y);
+    gap_index = 0;
+    for (int i = 0; i < kGapCount; ++i) {
+        if (kGaps[i].x == gap_x && kGaps[i].y == gap_y) {
+            gap_index = i;
+            break;
+        }
+    }
+    return gap_index;
+}
+
+void DisplayDrawOffsetTest() {
+    DisplayClear(Rgb(8, 8, 10));
+    uint16_t border = Rgb(240, 240, 220);
+    DisplayFillRect(0, 0, DISPLAY_WIDTH, 1, border);
+    DisplayFillRect(0, DISPLAY_HEIGHT - 1, DISPLAY_WIDTH, 1, border);
+    DisplayFillRect(0, 0, 1, DISPLAY_HEIGHT, border);
+    DisplayFillRect(DISPLAY_WIDTH - 1, 0, 1, DISPLAY_HEIGHT, border);
+    DisplayFillRect(2, 2, 6, 6, Rgb(220, 40, 40));
+    DisplayFillRect(DISPLAY_WIDTH - 8, 2, 6, 6, Rgb(40, 200, 60));
+    DisplayFillRect(2, DISPLAY_HEIGHT - 8, 6, 6, Rgb(40, 80, 220));
+    DisplayFillRect(DISPLAY_WIDTH - 8, DISPLAY_HEIGHT - 8, 6, 6, Rgb(230, 190, 40));
+    char line[22];
+    snprintf(line, sizeof(line), "GAP %d,%d", gap_x, gap_y);
+    DisplayText(28, 52, line, Rgb(240, 200, 90), 1);
+    DisplayText(16, 68, "L NEXT  R SAVE", Rgb(180, 160, 100), 1);
+}
 
 uint16_t Rgb(uint8_t r, uint8_t g, uint8_t b) {
     return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
@@ -82,6 +144,7 @@ bool DisplayInit() {
         esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR) != ESP_OK ||
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY) != ESP_OK ||
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y) != ESP_OK ||
+        esp_lcd_panel_set_gap(panel, gap_x, gap_y) != ESP_OK ||
         esp_lcd_panel_disp_on_off(panel, true) != ESP_OK) {
         ESP_LOGE(TAG, "ST7789 init failed");
         panel = nullptr;
@@ -149,6 +212,7 @@ void DisplayFlush() {
         uint16_t c = fb[i];
         tx[i] = static_cast<uint16_t>((c << 8) | (c >> 8));
     }
+    // Exclusive end coordinates: a 128x128 frame is the window [0,128) x [0,128).
     esp_lcd_panel_draw_bitmap(panel, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, tx);
     Unlock();
 }

@@ -7,6 +7,11 @@
 bool DisplayInit();
 bool DisplayReady();
 void DisplaySetBacklight(int percent);
+void DisplaySetGap(int x_gap, int y_gap);
+void DisplayGetGap(int* x_gap, int* y_gap);
+// Cycles the candidate panel offsets and returns the index now showing.
+int DisplayCycleGap();
+void DisplayDrawOffsetTest();
 uint16_t* DisplayFramebuffer();
 void DisplayFlush();
 void DisplayClear(uint16_t color);

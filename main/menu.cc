@@ -13,12 +13,13 @@ const char* kItems[] = {
     "BENCH MODE",
     "VOLUME",
     "WIFI SETUP",
+    "DISPLAY",
     "LINK DRIVE",
     "SYNC DRIVE",
     "UPDATE",
     "POCKET LOCK",
 };
-constexpr int kItemCount = 12;
+constexpr int kItemCount = 13;
 constexpr int kVisible = 7;
 int g_sel = 0;
 bool g_open = false;

@@ -6,8 +6,13 @@ namespace {
 
 int g_start = 22;
 int g_end = 7;
+bool g_synced = false;
 
 }  // namespace
+
+void QuietNoteClockSynced() { g_synced = true; }
+
+bool QuietClockSynced() { return g_synced; }
 
 void QuietSetWindow(int start_hour, int end_hour) {
     g_start = start_hour;
@@ -15,6 +20,9 @@ void QuietSetWindow(int start_hour, int end_hour) {
 }
 
 bool QuietActive() {
+    if (!QuietClockSynced()) {
+        return false;
+    }
     time_t now = time(nullptr);
     if (now < 1700000000) {
         return false;

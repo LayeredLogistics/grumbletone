@@ -13,3 +13,5 @@ void WifiStartSetupPortal(const DeviceSettings& current);
 
 std::string WifiApName();
 bool WifiIsConnected();
+// Plain-language last disconnect or join result. Empty when online.
+std::string WifiStatusText();

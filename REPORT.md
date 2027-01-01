@@ -2,10 +2,10 @@
 
 ESP-IDF 6.1, target ESP32-S3. The merged image is `release/grumbletone-aipi-lite-merged.bin`, flash at `0x0`.
 
-The firmware talks to Gemini Live over Wi-Fi, stores the owner's API key in NVS, and can sync notebooks to Google Drive with the owner's own OAuth client. No API key, Wi-Fi password, or OAuth secret is compiled into the image.
+This build fixes the first hardware-test bugs: Wi-Fi join, the right-tube glow rectangle, the menu closing on first open, and silent local audio while offline.
 
-This build was compiled and previewed on a host. It has not been run on the AIPI Lite.
+No API key, Wi-Fi password, or OAuth secret is compiled into the image.
 
 ## Test first
 
-Back up the stock 16 MB flash, flash the merged image at `0x0`, complete the setup page with your own Wi-Fi and Gemini key, then tap the right button and ask a short question.
+Back up the stock 16 MB flash, flash the merged image at `0x0`, and listen for the boot chime. Complete the setup page with your own Wi-Fi and Gemini key. If Wi-Fi fails, read the reason on the screen and on `192.168.4.1`.

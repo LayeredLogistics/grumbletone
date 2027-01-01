@@ -70,6 +70,9 @@ FaceMood g_tool_mood = FaceMood::kIdle;
 std::atomic<int64_t> g_tool_mood_until{0};
 std::atomic<bool> g_locked{false};
 std::atomic<bool> g_volume_mode{false};
+std::atomic<bool> g_offset_mode{false};
+int g_gap_saved_x = 0;
+int g_gap_saved_y = 0;
 std::atomic<bool> g_handoff{false};
 std::atomic<bool> g_bench{false};
 std::atomic<bool> g_subs{true};
@@ -307,6 +310,11 @@ void DrawStatus() {
         DisplayFlush();
         return;
     }
+    if (g_offset_mode.load()) {
+        DisplayDrawOffsetTest();
+        DisplayFlush();
+        return;
+    }
     if (g_locked.load()) {
         DisplayClear(Rgb(8, 6, 4));
         DisplayText(28, 52, "LOCKED", Rgb(240, 180, 70), 2);
@@ -408,8 +416,10 @@ void DrawStatus() {
         if (g_subs.load() && status != "SETUP" && status != "WIFI" && status != "WARMING") {
             TickerDraw(t);
         }
-        if (status == "SETUP" || status == "WIFI" || status == "WARMING" || status == "OFFLINE" ||
-            !g_subs.load()) {
+        if (status == "WIFI" || status == "OFFLINE") {
+            std::string wifi = WifiStatusText();
+            FaceDrawBanner(wifi.empty() ? status.c_str() : wifi.substr(0, 21).c_str());
+        } else if (status == "SETUP" || status == "WARMING" || !g_subs.load()) {
             FaceDrawBanner(status.c_str());
         }
     }
@@ -438,6 +448,31 @@ void PlayIdleSound(int kind) {
         }
         PlayPush(chunk, 240);
     }
+}
+
+void PlayTone(int hz, int ms, int amp) {
+    if (g_play == nullptr || hz <= 0 || ms <= 0) {
+        return;
+    }
+    int samples = 24000 * ms / 1000;
+    int16_t chunk[240];
+    int phase = 0;
+    while (samples > 0) {
+        int n = samples > 240 ? 240 : samples;
+        for (int i = 0; i < n; ++i) {
+            float t = static_cast<float>(phase++) / 24000.f;
+            chunk[i] = static_cast<int16_t>(std::sin(t * hz * 6.2832f) * amp);
+        }
+        PlayPush(chunk, n);
+        samples -= n;
+    }
+}
+
+void PlayBootChime() {
+    ESP_LOGI(TAG, "boot chime, amp=%d", AudioHwAmpEnabled() ? 1 : 0);
+    PlayTone(660, 90, 5000);
+    PlayTone(880, 120, 5000);
+    PlayTone(520, 80, 3500);
 }
 
 void PlayGrumble(bool critical) {
@@ -490,8 +525,9 @@ void UiTask(void*) {
         bool idle = false;
         {
             std::lock_guard<std::mutex> lock(g_ui_mu);
-            idle = g_status == "IDLE" && !g_talking.load() && !MenuIsOpen() && !CardsVisible() &&
-                   !OfflineActive() && !TimersAlarmActive();
+            idle = (g_status == "IDLE" || g_status == "OFFLINE") && !g_talking.load() &&
+                   !MenuIsOpen() && !CardsVisible() && !OfflineActive() && !TimersAlarmActive() &&
+                   !g_offset_mode.load();
         }
         int sound = 0;
         bool quiet = QuietActive();
@@ -604,6 +640,12 @@ void ApplyMenuChoice() {
         WifiStartSetupPortal(g_settings);
         return;
     }
+    if (strcmp(item, "DISPLAY") == 0) {
+        MenuClose();
+        DisplayGetGap(&g_gap_saved_x, &g_gap_saved_y);
+        g_offset_mode.store(true);
+        return;
+    }
     if (strcmp(item, "LINK DRIVE") == 0) {
         MenuClose();
         DriveStartLink();
@@ -664,6 +706,27 @@ void StopTalk() {
     xQueueSend(g_talk_q, &cmd, 0);
 }
 
+struct DebouncedButton {
+    bool stable = false;
+    bool last_raw = false;
+    int count = 0;
+};
+
+bool Debounce(DebouncedButton* button, bool raw) {
+    if (raw == button->last_raw) {
+        if (button->count < 3) {
+            button->count++;
+        }
+        if (button->count >= 2) {
+            button->stable = raw;
+        }
+    } else {
+        button->last_raw = raw;
+        button->count = 1;
+    }
+    return button->stable;
+}
+
 void ControlTask(void*) {
     bool left_was = false;
     bool right_was = false;
@@ -673,31 +736,46 @@ void ControlTask(void*) {
     bool left_back = false;
     bool both_fired = false;
     bool left_power = false;
+    bool wait_release = false;
+    DebouncedButton left_db;
+    DebouncedButton right_db;
 
     while (true) {
-        bool left = ButtonDown(BUTTON_LEFT_GPIO);
-        bool right = ButtonDown(BUTTON_RIGHT_GPIO);
+        bool left = Debounce(&left_db, ButtonDown(BUTTON_LEFT_GPIO));
+        bool right = Debounce(&right_db, ButtonDown(BUTTON_RIGHT_GPIO));
         int64_t now = esp_timer_get_time();
 
         if (left && right) {
             if (both_down_us == 0) {
                 both_down_us = now;
-                both_fired = false;
             } else if (!both_fired && now - both_down_us > 1000000) {
                 both_fired = true;
+                wait_release = true;
                 if (g_locked.load()) {
                     g_locked.store(false);
                 } else {
                     g_volume_mode.store(false);
+                    g_offset_mode.store(false);
                     CardsDismiss();
                     MenuOpen();
                 }
             }
         } else {
             both_down_us = 0;
+        }
+
+        // The chord that opens the menu must be fully released before any
+        // tap or hold is accepted. Otherwise the release looks like a nav press
+        // and the first menu closes immediately.
+        if (wait_release) {
             if (!left && !right) {
+                wait_release = false;
                 both_fired = false;
             }
+            left_was = left;
+            right_was = right;
+            vTaskDelay(pdMS_TO_TICKS(15));
+            continue;
         }
 
         if (left && !left_was) {
@@ -710,6 +788,9 @@ void ControlTask(void*) {
             if (!g_locked.load()) {
                 if (g_volume_mode.load()) {
                     g_volume_mode.store(false);
+                } else if (g_offset_mode.load()) {
+                    DisplaySetGap(g_gap_saved_x, g_gap_saved_y);
+                    g_offset_mode.store(false);
                 } else if (TimersAlarmActive()) {
                     TimersDismissAlarm();
                 } else if (DriveLinkActive()) {
@@ -742,6 +823,9 @@ void ControlTask(void*) {
                     }
                     AudioHwSetVolume(QuietVolume(g_settings.volume));
                     SaveSettings(g_settings);
+                    PlayTone(740, 80, 4500);
+                } else if (g_offset_mode.load()) {
+                    DisplayCycleGap();
                 } else if (OfflineActive()) {
                     OfflineLeftTap();
                 } else if (MenuIsOpen()) {
@@ -768,6 +852,11 @@ void ControlTask(void*) {
                     }
                     AudioHwSetVolume(QuietVolume(g_settings.volume));
                     SaveSettings(g_settings);
+                    PlayTone(880, 80, 4500);
+                } else if (g_offset_mode.load()) {
+                    DisplayGetGap(&g_settings.gap_x, &g_settings.gap_y);
+                    SaveSettings(g_settings);
+                    g_offset_mode.store(false);
                 } else if (TimersAlarmActive()) {
                     TimersDismissAlarm();
                 } else if (OfflineActive()) {
@@ -899,6 +988,7 @@ extern "C" void app_main(void) {
         ESP_LOGW(TAG, "wake word unavailable; bench mode stays hands-free");
     }
     g_settings = LoadSettings();
+    DisplaySetGap(g_settings.gap_x, g_settings.gap_y);
     DriveInit(g_settings);
     MoodInit();
     OtaInit();
@@ -923,6 +1013,12 @@ extern "C" void app_main(void) {
     if (!audio_ok || g_play == nullptr) {
         g_hw_error.store(true);
         SetStatus("ERROR", audio_ok ? "Playback buffer failed" : "Audio codec failed");
+        ESP_LOGE(TAG, "audio unavailable, amp=%d", AudioHwAmpEnabled() ? 1 : 0);
+    } else {
+        // Start playback before Wi-Fi so the boot chime and offline sounds work
+        // even when the radio never joins a network.
+        xTaskCreatePinnedToCore(AudioTask, "audio", 8192, nullptr, 6, nullptr, 1);
+        PlayBootChime();
     }
 
     if (!SettingsReady(g_settings)) {
@@ -939,17 +1035,24 @@ extern "C" void app_main(void) {
     if (display_ok) {
         DrawStatus();
     }
-    bool online = WifiConnect(g_settings, 20000);
+    bool online = WifiConnect(g_settings, 30000);
     if (!online) {
-        SetStatus("OFFLINE", "Menu TOOLS work");
+        std::string reason = WifiStatusText();
+        ESP_LOGW(TAG, "wifi join failed: %s", reason.c_str());
+        SetStatus("WIFI", reason);
         if (display_ok) {
             DrawStatus();
         }
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        // Re-open setup instead of sitting offline with no way back except the menu.
+        SetStatus("SETUP", reason);
+        WifiStartSetupPortal(g_settings);
     }
 
     setenv("TZ", "EST5EDT,M3.2.0,M11.1.0", 1);
     tzset();
     esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    sntp.sync_cb = [](struct timeval*) { QuietNoteClockSynced(); };
     esp_netif_sntp_init(&sntp);
     NotebooksPurgeExpired();
 
@@ -1554,9 +1657,6 @@ extern "C" void app_main(void) {
     }
 
     g_talk_q = xQueueCreate(4, sizeof(TalkCmd));
-    if (audio_ok) {
-        xTaskCreatePinnedToCore(AudioTask, "audio", 8192, nullptr, 6, nullptr, 1);
-    }
     xTaskCreate(TalkTask, "talk", 12288, nullptr, 5, nullptr);
     xTaskCreate(ControlTask, "control", 8192, nullptr, 5, nullptr);
 

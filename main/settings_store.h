@@ -16,6 +16,8 @@ struct DeviceSettings {
     int quiet_start = 22;
     int quiet_end = 7;
     std::string ota_url;
+    int gap_x = 0;
+    int gap_y = 0;
 };
 
 DeviceSettings LoadSettings();
